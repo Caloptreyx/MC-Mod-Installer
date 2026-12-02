@@ -529,7 +529,7 @@ pub fn detect(inputs: &Inputs) -> Detection {
         .enumerate()
         .filter(|(index, candidate)| {
             (RANK_ARGS..=RANK_FILES).contains(&candidate.rank)
-                && (!agrees(*candidate)
+                && (!agrees(candidate)
                     || (Some(*index) != minecraft_index
                         && chosen_minecraft.is_some()
                         && candidate.minecraft.is_some()
@@ -995,8 +995,10 @@ struct LogHints {
     software: Option<Software>,
     minecraft: Option<String>,
     loader_version: Option<String>,
-    server_version: Option<String>,
+    starting_version: Option<String>,
+    incidental_version: Option<String>,
     line: Option<String>,
+    line_from_incidental: bool,
 }
 
 fn parse_log(log: &str) -> LogHints {
@@ -1017,9 +1019,10 @@ fn parse_log(log: &str) -> LogHints {
         LazyLock::new(|| Regex::new(r"Booting up Velocity (\S+)").unwrap());
     static BUNGEE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"Enabled (BungeeCord|Waterfall) version (\S+)").unwrap());
-    static SERVER_VERSION: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)(?:Starting minecraft server version|\bfor Minecraft) (\S+)").unwrap()
-    });
+    static STARTING_SERVER: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)Starting minecraft server version (\S+)").unwrap());
+    static FOR_MINECRAFT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)\bfor Minecraft (\S+)").unwrap());
 
     let mut hints = LogHints::default();
     let found = |hints: &mut LogHints,
@@ -1027,11 +1030,18 @@ fn parse_log(log: &str) -> LogHints {
                  software: Option<Software>,
                  minecraft: Option<String>,
                  loader_version: Option<String>| {
-        if hints.software.is_none() && software.is_some() {
-            hints.software = software;
-            hints.minecraft = minecraft;
+        let Some(software) = software else {
+            return;
+        };
+        let refine = hints
+            .software
+            .is_some_and(|current| software.descends_from(current));
+        if hints.software.is_none() || refine {
+            hints.software = Some(software);
+            hints.minecraft = minecraft.or_else(|| hints.minecraft.take());
             hints.loader_version = loader_version;
             hints.line = Some(line.to_string());
+            hints.line_from_incidental = false;
         }
     };
 
@@ -1119,13 +1129,23 @@ fn parse_log(log: &str) -> LogHints {
             found(&mut hints, line, software, None, None);
         }
 
-        if hints.server_version.is_none()
-            && let Some(captures) = SERVER_VERSION.captures(line)
+        if hints.starting_version.is_none()
+            && let Some(captures) = STARTING_SERVER.captures(line)
             && let Some(version) = valid(&captures[1])
         {
-            hints.server_version = Some(version);
+            hints.starting_version = Some(version);
+            if hints.line.is_none() || hints.line_from_incidental {
+                hints.line = Some(line.to_string());
+                hints.line_from_incidental = false;
+            }
+        } else if hints.incidental_version.is_none()
+            && let Some(captures) = FOR_MINECRAFT.captures(line)
+            && let Some(version) = valid(&captures[1])
+        {
+            hints.incidental_version = Some(version);
             if hints.line.is_none() {
                 hints.line = Some(line.to_string());
+                hints.line_from_incidental = true;
             }
         }
     }
@@ -1145,14 +1165,26 @@ fn from_log(inputs: &Inputs, installed_at: Option<Time>) -> Option<Candidate> {
         })
         .map(|entry| entry.modified);
 
-    Some(
-        Candidate::new(Source::Log, RANK_FRESH, Confidence::High, &line)
-            .software(hints.software)
-            .minecraft(hints.minecraft.or(hints.server_version))
-            .loader_version(hints.loader_version)
-            .at(modified)
-            .fresh_since(installed_at),
-    )
+    let mut candidate = Candidate::new(Source::Log, RANK_FRESH, Confidence::High, &line)
+        .software(hints.software)
+        .minecraft(
+            hints
+                .minecraft
+                .or(hints.starting_version)
+                .or(hints.incidental_version),
+        )
+        .loader_version(hints.loader_version)
+        .at(modified)
+        .fresh_since(installed_at);
+    // When we know an install timestamp but cannot prove `latest.log` is newer (e.g. >100 newer
+    // entries in `logs/` pushed it off page 1), do not promote it as a high-confidence fresh log.
+    if modified.is_none() && installed_at.is_some() {
+        candidate.rank = RANK_STALE;
+        candidate.confidence = Confidence::Low;
+        candidate.note = Some(Note::Stale);
+    }
+
+    Some(candidate)
 }
 
 /// `(software, minecraft, build)` of a `version_history.json` `currentVersion`, e.g.
@@ -1278,8 +1310,7 @@ fn loader_files(inputs: &Inputs) -> Vec<Candidate> {
     let mut candidates = Vec::new();
     let intermediary = newest(inputs.fabric_intermediary.as_deref(), |entry| {
         valid(&entry.name)
-    })
-    .map(|(_, version)| version);
+    });
 
     let present = |names: &[(&str, bool)]| {
         names
@@ -1309,7 +1340,7 @@ fn loader_files(inputs: &Inputs) -> Vec<Candidate> {
         };
         candidates.push(
             files_candidate(&detail, Software::Quilt, time)
-                .minecraft(intermediary.clone())
+                .minecraft(intermediary.as_ref().map(|(_, version)| version.clone()))
                 .loader_version(quilt_loader.map(|(_, version)| version)),
         );
     }
@@ -1317,45 +1348,62 @@ fn loader_files(inputs: &Inputs) -> Vec<Candidate> {
     static FABRIC_LAUNCHER: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)^fabric-server-mc\.([^-]+)-loader\.([^-]+)-launcher\.[^/]*\.jar$").unwrap()
     });
-    let mut fabric_files = present(&[
+    let fabric_files = present(&[
         (".fabric", true),
         ("fabric-server-launch.jar", false),
         ("fabric-server-launcher.properties", false),
     ]);
-    let launcher = inputs.root_jars().find_map(|entry| {
+    let launcher = newest(Some(inputs.root.as_slice()), |entry| {
+        if entry.directory {
+            return None;
+        }
         let captures = FABRIC_LAUNCHER.captures(&entry.name)?;
-        Some((entry, valid(&captures[1]), safe_version(&captures[2])))
+        Some((
+            entry.name.clone(),
+            valid(&captures[1]),
+            safe_version(&captures[2]),
+        ))
     });
-    if let Some((entry, _, _)) = &launcher {
-        fabric_files.push(*entry);
-    }
     let fabric_loader = newest(inputs.fabric_loader.as_deref(), |entry| {
         safe_version(&entry.name)
     });
-    if !fabric_files.is_empty() || inputs.fabric_loader.is_some() {
+    if !fabric_files.is_empty() || launcher.is_some() || inputs.fabric_loader.is_some() {
         let time = fabric_files
             .iter()
             .map(|entry| entry.modified)
+            .chain(launcher.as_ref().map(|(time, _)| *time))
             .chain(fabric_loader.as_ref().map(|(time, _)| *time))
             .max();
-        let detail = match &fabric_loader {
-            Some((_, version)) => format!("libraries/net/fabricmc/fabric-loader/{version}"),
-            None => fabric_files.first().map_or(
-                "libraries/net/fabricmc/fabric-loader".to_string(),
-                |entry| entry.name.clone(),
-            ),
+        let launcher_minecraft = launcher
+            .as_ref()
+            .and_then(|(t, (_, mc, _))| mc.clone().map(|v| (*t, v)));
+        let launcher_loader = launcher
+            .as_ref()
+            .and_then(|(t, (name, _, loader))| loader.clone().map(|v| (*t, name.clone(), v)));
+        let fabric_minecraft = [launcher_minecraft, intermediary]
+            .into_iter()
+            .flatten()
+            .max_by_key(|(t, _)| *t)
+            .map(|(_, version)| version);
+        let chosen_loader = [
+            launcher_loader,
+            fabric_loader.map(|(t, v)| (t, format!("libraries/net/fabricmc/fabric-loader/{v}"), v)),
+        ]
+        .into_iter()
+        .flatten()
+        .max_by_key(|(t, _, _)| *t);
+        let detail = match &chosen_loader {
+            Some((_, detail, _)) => detail.clone(),
+            None => launcher
+                .as_ref()
+                .map(|(_, (name, _, _))| name.clone())
+                .or_else(|| fabric_files.first().map(|entry| entry.name.clone()))
+                .unwrap_or_else(|| "libraries/net/fabricmc/fabric-loader".to_string()),
         };
-        let (launcher_minecraft, launcher_loader) = launcher
-            .map(|(_, minecraft, loader)| (minecraft, loader))
-            .unwrap_or_default();
         candidates.push(
             files_candidate(&detail, Software::Fabric, time)
-                .minecraft(intermediary.or(launcher_minecraft))
-                .loader_version(
-                    fabric_loader
-                        .map(|(_, version)| version)
-                        .or(launcher_loader),
-                ),
+                .minecraft(fabric_minecraft)
+                .loader_version(chosen_loader.map(|(_, _, version)| version)),
         );
     }
 
@@ -1412,7 +1460,13 @@ fn loader_files(inputs: &Inputs) -> Vec<Candidate> {
             safe_version(&captures[2]),
         ))
     });
-    if let Some((time, (detail, minecraft, version))) = forge.or(legacy) {
+    // Compare mtimes so switching between modern and legacy Forge picks the newer install;
+    // on equal mtimes, modern Forge libraries win (last element in `max_by_key`).
+    if let Some((time, (detail, minecraft, version))) = [legacy, forge]
+        .into_iter()
+        .flatten()
+        .max_by_key(|(time, _)| *time)
+    {
         candidates.push(
             files_candidate(&detail, Software::Forge, Some(time))
                 .minecraft(Some(minecraft))
@@ -1622,11 +1676,27 @@ fn from_variables(variables: &[(String, String)]) -> Option<Candidate> {
     .into_iter()
     .find_map(|name| Some((name, valid(lookup(name)?)?)));
 
-    // A variable explicitly set to a software name (e.g. `SERVER_TYPE=fabric`) is the strongest
-    // signal; fall back to loader-specific version variables.
-    let by_value = variables
+    // Only inspect known Minecraft software variable names so unrelated settings (e.g.
+    // `MODE=vanilla`, `WORLD_NAME=paper`) never mis-detect server software.
+    const SOFTWARE_VARS: &[&str] = &[
+        "SERVER_TYPE",
+        "TYPE",
+        "MINECRAFT_TYPE",
+        "MC_TYPE",
+        "SERVER_SOFTWARE",
+        "SOFTWARE",
+        "MOD_LOADER",
+        "MODLOADER",
+        "LOADER",
+        "LOADER_TYPE",
+        "FORK",
+        "SERVER_FORK",
+        "PLATFORM",
+        "PROJECT",
+    ];
+    let by_value = SOFTWARE_VARS
         .iter()
-        .find_map(|(key, value)| Some((key.as_str(), Software::from_id(value)?, None)));
+        .find_map(|name| Some((*name, Software::from_id(lookup(name)?)?, None)));
     let by_name = [
         ("NEOFORGE_VERSION", Software::NeoForge),
         ("QUILT_VERSION", Software::Quilt),
@@ -2168,6 +2238,7 @@ mod tests {
     fn source_priority() {
         let all = Inputs {
             latest_log: Some("Loading Minecraft 1.20.1 with Fabric Loader 0.15.3\n".to_string()),
+            logs: Some(vec![file("latest.log", 10)]),
             forge: dirs(&[("1.19.2-43.3.0", 0)]),
             variables: vars(&[("MINECRAFT_VERSION", "1.18.2"), ("QUILT_VERSION", "0.19")]),
             egg_name: "NeoForge".to_string(),
@@ -2734,6 +2805,134 @@ mod tests {
         });
         assert!(detection.minecraft);
         assert_eq!(detection.software, None);
+    }
+
+    #[test]
+    fn stale_log_when_modified_timestamp_unknown() {
+        // When `logs/` has >100 newer files, `latest.log` is absent from page 1 (`modified = None`).
+        // With an install timestamp present, do not promote that log over newer loader files.
+        let detection = detect(&Inputs {
+            latest_log: Some("Loading Minecraft 1.20.1 with Fabric Loader 0.15.3\n".to_string()),
+            logs: Some(vec![file("2026-01-02-1.log.gz", 500)]),
+            neoforge: dirs(&[("21.1.77", 200)]),
+            ..Default::default()
+        });
+        expect(
+            &detection,
+            Some((Software::NeoForge, Source::Files)),
+            Some(("1.21.1", Source::Files)),
+        );
+        assert!(detection.log_stale);
+        let log = detection
+            .evidence
+            .iter()
+            .find(|evidence| evidence.source == Source::Log)
+            .unwrap();
+        assert_eq!(log.note, Some(Note::Stale));
+    }
+
+    #[test]
+    fn variables_ignore_unrelated_env_names() {
+        let detection = detect(&Inputs {
+            variables: vars(&[
+                ("MODE", "vanilla"),
+                ("WORLD_NAME", "paper"),
+                ("MOTD", "forge"),
+            ]),
+            ..Default::default()
+        });
+        expect(&detection, None, None);
+        assert!(!detection.minecraft);
+
+        let known = detect(&Inputs {
+            variables: vars(&[("MOD_LOADER", "neoforge"), ("MC_VERSION", "1.21.1")]),
+            ..Default::default()
+        });
+        expect(
+            &known,
+            Some((Software::NeoForge, Source::Variables)),
+            Some(("1.21.1", Source::Variables)),
+        );
+    }
+
+    #[test]
+    fn log_refines_hybrid_brands_after_forge_modlauncher() {
+        let mohist = detect(&log(
+            "[12:00:00] [main/INFO] [cp.mo.mo.Launcher/MODLAUNCHER]: ModLauncher running: args [--launchTarget, forgeserver, --fml.forgeVersion, 47.2.0, --fml.mcVersion, 1.20.1, --fml.forgeGroup, net.minecraftforge]\n\
+             [12:00:10] [Server thread/INFO]: This server is running Mohist version 1.20.1-929 (MC: 1.20.1)\n",
+        ));
+        expect(
+            &mohist,
+            Some((Software::Mohist, Source::Log)),
+            Some(("1.20.1", Source::Log)),
+        );
+        assert_eq!(mohist.family, Some(Family::Hybrid));
+        assert_eq!(mohist.mod_loaders, [Loader::Forge]);
+
+        let arclight = detect(&log(
+            "[12:00:00] [main/INFO] [cp.mo.mo.Launcher/MODLAUNCHER]: ModLauncher running: args [--launchTarget, forgeserver, --fml.forgeVersion, 47.2.0, --fml.mcVersion, 1.20.1]\n\
+             [12:00:12] [Server thread/INFO]: This server is running Arclight version 1.20.1-1.0.5\n",
+        ));
+        expect(
+            &arclight,
+            Some((Software::Arclight, Source::Log)),
+            Some(("1.20.1", Source::Log)),
+        );
+    }
+
+    #[test]
+    fn log_prioritizes_starting_server_version_over_incidental() {
+        let detection = detect(&log(
+            "[12:00:00] [main/INFO]: Initializing SomeMod 1.0 for Minecraft 1.20.1\n\
+             [12:00:05] [Server thread/INFO]: Starting minecraft server version 1.21.1\n",
+        ));
+        expect(&detection, None, Some(("1.21.1", Source::Log)));
+    }
+
+    #[test]
+    fn mtime_tie_breaking_between_legacy_and_modern_loaders() {
+        // Newer legacy Forge jar beats older modern Forge libraries (e.g. downgrade to 1.12.2).
+        let downgraded = detect(&Inputs {
+            root: vec![file("forge-1.12.2-14.23.5.2860.jar", 300)],
+            forge: dirs(&[("1.20.1-47.2.0", 100)]),
+            ..Default::default()
+        });
+        expect(
+            &downgraded,
+            Some((Software::Forge, Source::Files)),
+            Some(("1.12.2", Source::Files)),
+        );
+        assert_eq!(loader_version(&downgraded), Some("14.23.5.2860"));
+
+        // Newer modern Forge libraries beat older legacy Forge jar.
+        let upgraded = detect(&Inputs {
+            root: vec![file("forge-1.12.2-14.23.5.2860.jar", 100)],
+            forge: dirs(&[("1.20.1-47.2.0", 300)]),
+            ..Default::default()
+        });
+        expect(
+            &upgraded,
+            Some((Software::Forge, Source::Files)),
+            Some(("1.20.1", Source::Files)),
+        );
+        assert_eq!(loader_version(&upgraded), Some("47.2.0"));
+
+        // Newer Fabric launcher jar beats older Fabric intermediary/loader libraries.
+        let fabric_new_jar = detect(&Inputs {
+            root: vec![file(
+                "fabric-server-mc.1.21.4-loader.0.16.10-launcher.1.0.1.jar",
+                300,
+            )],
+            fabric_loader: dirs(&[("0.15.3", 100)]),
+            fabric_intermediary: dirs(&[("1.20.1", 100)]),
+            ..Default::default()
+        });
+        expect(
+            &fabric_new_jar,
+            Some((Software::Fabric, Source::Files)),
+            Some(("1.21.4", Source::Files)),
+        );
+        assert_eq!(loader_version(&fabric_new_jar), Some("0.16.10"));
     }
 
     #[test]

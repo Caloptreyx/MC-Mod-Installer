@@ -295,7 +295,11 @@ fn non_empty(value: Option<String>) -> Option<String> {
 
 pub fn is_https_url_on(url: &str, hosts: &[&str]) -> bool {
     url::Url::parse(url).is_ok_and(|url| {
-        url.scheme() == "https" && url.host_str().is_some_and(|host| hosts.contains(&host))
+        url.scheme() == "https"
+            && url.port().is_none()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.host_str().is_some_and(|host| hosts.contains(&host))
     })
 }
 
@@ -371,25 +375,43 @@ pub fn project_details(project: Mod, body: String) -> ModProject {
     }
 }
 
-/// The newest release among a project's latest files for one of `loaders` (all when empty) and
-/// `game_version` (any when `None`).
+/// The newest release among a project's latest files for one of `loaders` (in preference order;
+/// all when empty) and `game_version` (any when `None`).
 pub fn newest_release(
     indexes: &[FileIndex],
     loaders: &[i64],
     game_version: Option<&str>,
 ) -> Option<i64> {
-    indexes
+    let matching: Vec<&FileIndex> = indexes
         .iter()
         .filter(|index| index.release_type == RELEASE)
         .filter(|index| game_version.is_none_or(|version| index.game_version == version))
-        .filter(|index| {
-            loaders.is_empty()
-                || index
-                    .mod_loader
-                    .is_some_and(|mod_loader| loaders.contains(&mod_loader))
-        })
-        .map(|index| index.file_id)
-        .max()
+        .collect();
+
+    if loaders.is_empty() {
+        return matching.iter().map(|index| index.file_id).max();
+    }
+
+    // Check loaders in preference order so a native build (e.g. Quilt) is not superseded by a
+    // higher file id from a fallback loader (e.g. Fabric).
+    for &loader in loaders {
+        if let Some(id) = matching
+            .iter()
+            .filter(|index| index.mod_loader == Some(loader))
+            .map(|index| index.file_id)
+            .max()
+        {
+            return Some(id);
+        }
+    }
+
+    // Fall back to untagged (`modLoader: null`) files only when no release for this game version
+    // specifies a loader (common on older Minecraft versions like 1.12.2).
+    if matching.iter().all(|index| index.mod_loader.is_none()) {
+        return matching.iter().map(|index| index.file_id).max();
+    }
+
+    None
 }
 
 pub fn map_file(file: File) -> ModVersion {
@@ -572,9 +594,41 @@ mod tests {
             index(9, "1.20.1", 1, Some(4)),
         ];
         assert_eq!(newest_release(&indexes, &[4], Some("1.21.1")), Some(10));
-        assert_eq!(newest_release(&indexes, &[4, 6], Some("1.21.1")), Some(11));
+        // Preference order: primary loader 4 beats higher file_id on fallback loader 6.
+        assert_eq!(newest_release(&indexes, &[4, 6], Some("1.21.1")), Some(10));
+        assert_eq!(newest_release(&indexes, &[6, 4], Some("1.21.1")), Some(11));
         assert_eq!(newest_release(&indexes, &[1], Some("1.21.1")), None);
         assert_eq!(newest_release(&indexes, &[], None), Some(11));
+
+        // Quilt server prefers native Quilt build over a newer Fabric build, and falls back to
+        // Fabric only when no Quilt build exists.
+        let quilt_and_fabric = [
+            index(100, "1.21.1", 1, Some(5)),
+            index(105, "1.21.1", 1, Some(4)),
+        ];
+        assert_eq!(
+            newest_release(&quilt_and_fabric, &[5, 4], Some("1.21.1")),
+            Some(100)
+        );
+        let fabric_only = [index(105, "1.21.1", 1, Some(4))];
+        assert_eq!(
+            newest_release(&fabric_only, &[5, 4], Some("1.21.1")),
+            Some(105)
+        );
+
+        // Legacy untagged (`modLoader: null`) files match when no release for that version tags a
+        // loader, but do not leak across when another loader is explicitly tagged.
+        let legacy_untagged = [index(5, "1.12.2", 1, None), index(8, "1.12.2", 1, None)];
+        assert_eq!(
+            newest_release(&legacy_untagged, &[1], Some("1.12.2")),
+            Some(8)
+        );
+        let mixed_untagged = [index(5, "1.21.1", 1, None), index(8, "1.21.1", 1, Some(4))];
+        assert_eq!(newest_release(&mixed_untagged, &[1], Some("1.21.1")), None);
+        assert_eq!(
+            newest_release(&mixed_untagged, &[4], Some("1.21.1")),
+            Some(8)
+        );
     }
 
     #[test]

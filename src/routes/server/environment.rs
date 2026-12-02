@@ -9,11 +9,16 @@ mod get {
     use serde::Serialize;
     use shared::{
         ApiError, GetState,
-        models::{server::GetServer, server_variable::ServerVariable, user::GetPermissionManager},
+        models::{
+            server::GetServer,
+            server_variable::ServerVariable,
+            user::{GetPermissionManager, GetUser},
+        },
         response::{ApiResponse, ApiResponseResult},
     };
     use utoipa::ToSchema;
 
+    const LIMIT: u64 = 30;
     const LOG_LINES: u64 = 400;
     const ROOT_MAX_PAGES: u64 = 10;
     const SMALL_MAX_PAGES: u64 = 2;
@@ -53,6 +58,7 @@ mod get {
     #[utoipa::path(get, path = "/", responses(
         (status = OK, body = inline(Response)),
         (status = UNAUTHORIZED, body = ApiError),
+        (status = TOO_MANY_REQUESTS, body = ApiError),
     ), params(
         (
             "server" = uuid::Uuid,
@@ -63,9 +69,18 @@ mod get {
     pub async fn route(
         state: GetState,
         permissions: GetPermissionManager,
+        user: GetUser,
         mut server: GetServer,
     ) -> ApiResponseResult {
-        permissions.has_server_permission("files.read")?;
+        super::super::authorize(
+            &state,
+            &permissions,
+            &user,
+            "files.read",
+            "environment",
+            LIMIT,
+        )
+        .await?;
 
         // File contents (log, launch scripts, markers, the override) need read-content, like the
         // panel's own file routes; listings only need read.
@@ -257,7 +272,10 @@ mod get {
                 )
                 .await
                 .ok()??;
-                let name = directory.trim_start_matches("versions/").to_string();
+                let name = directory
+                    .strip_prefix("versions/")
+                    .unwrap_or(&directory)
+                    .to_string();
                 Some((name, dir_entries(entries)))
             },
         );

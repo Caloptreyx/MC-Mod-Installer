@@ -57,10 +57,15 @@ mod put_settings {
     use serde::{Deserialize, Serialize};
     use shared::{
         ApiError, GetState,
-        models::{admin_activity::GetAdminActivityLogger, user::GetPermissionManager},
+        models::{
+            admin_activity::GetAdminActivityLogger,
+            user::{GetPermissionManager, GetUser},
+        },
         response::{ApiResponse, ApiResponseResult},
     };
     use utoipa::ToSchema;
+
+    const LIMIT: u64 = 20;
 
     #[derive(ToSchema, Validate, Deserialize)]
     pub struct Payload {
@@ -80,14 +85,25 @@ mod put_settings {
         (status = OK, body = inline(Response)),
         (status = BAD_REQUEST, body = ApiError),
         (status = UNAUTHORIZED, body = ApiError),
+        (status = TOO_MANY_REQUESTS, body = ApiError),
     ), request_body = inline(Payload))]
     pub async fn route(
         state: GetState,
         permissions: GetPermissionManager,
+        user: GetUser,
         activity_logger: GetAdminActivityLogger,
         shared::Payload(data): shared::Payload<Payload>,
     ) -> ApiResponseResult {
         permissions.has_admin_permission("modinstaller.manage")?;
+        state
+            .cache
+            .ratelimit(
+                "modinstaller/admin_settings",
+                LIMIT,
+                60,
+                user.uuid.to_string(),
+            )
+            .await?;
 
         if let Err(errors) = shared::utils::validate_data(&data) {
             return ApiResponse::new_serialized(ApiError::new_strings_value(errors))
@@ -97,6 +113,9 @@ mod put_settings {
 
         // a pasted key with a trailing newline is not a valid header value
         let key = data.curseforge_api_key.trim();
+        if !key.is_empty() {
+            crate::curseforge::validate_api_key(key)?;
+        }
 
         let mut settings = state.settings.get_mut().await?;
         let extension = settings.find_mut_extension_settings::<ExtensionSettingsData>()?;
@@ -126,10 +145,12 @@ mod verify {
     use serde::{Deserialize, Serialize};
     use shared::{
         ApiError, GetState,
-        models::user::GetPermissionManager,
+        models::user::{GetPermissionManager, GetUser},
         response::{ApiResponse, ApiResponseResult},
     };
     use utoipa::ToSchema;
+
+    const LIMIT: u64 = 20;
 
     #[derive(ToSchema, Validate, Deserialize)]
     pub struct Payload {
@@ -146,14 +167,25 @@ mod verify {
         (status = OK, body = inline(Response)),
         (status = BAD_REQUEST, body = ApiError),
         (status = UNAUTHORIZED, body = ApiError),
+        (status = TOO_MANY_REQUESTS, body = ApiError),
         (status = BAD_GATEWAY, body = ApiError),
     ), request_body = inline(Payload))]
     pub async fn route(
         state: GetState,
         permissions: GetPermissionManager,
+        user: GetUser,
         shared::Payload(data): shared::Payload<Payload>,
     ) -> ApiResponseResult {
         permissions.has_admin_permission("modinstaller.manage")?;
+        state
+            .cache
+            .ratelimit(
+                "modinstaller/admin_verify",
+                LIMIT,
+                60,
+                user.uuid.to_string(),
+            )
+            .await?;
 
         if let Err(errors) = shared::utils::validate_data(&data) {
             return ApiResponse::new_serialized(ApiError::new_strings_value(errors))
@@ -177,6 +209,7 @@ mod verify {
             },
         };
 
+        crate::curseforge::validate_api_key(&key)?;
         crate::curseforge::verify_key(&key).await?;
 
         ApiResponse::new_serialized(Response {}).ok()

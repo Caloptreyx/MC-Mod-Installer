@@ -13,6 +13,8 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 const BROWSE_PERMISSION: &str = "files.read";
 /// Identifying installed jars works on their hashes, which need read-content.
 const IDENTIFY_PERMISSION: &str = "files.read-content";
+const BROWSE_BUCKET: &str = "curseforge_browse";
+const IDENTIFY_BUCKET: &str = "curseforge_identify";
 const BROWSE_LIMIT: u64 = 120;
 const IDENTIFY_LIMIT: u64 = 20;
 
@@ -22,9 +24,10 @@ async fn authorize(
     permissions: &PermissionManager,
     user: &User,
     permission: &str,
+    bucket: &str,
     limit: u64,
 ) -> Result<String, ApiResponse> {
-    super::authorize(state, permissions, user, permission, "curseforge", limit).await?;
+    super::authorize(state, permissions, user, permission, bucket, limit).await?;
     crate::settings::curseforge_key(state)
         .await?
         .ok_or_else(|| {
@@ -87,7 +90,7 @@ mod status {
             &permissions,
             &user,
             super::BROWSE_PERMISSION,
-            "curseforge",
+            super::BROWSE_BUCKET,
             super::BROWSE_LIMIT,
         )
         .await?;
@@ -121,7 +124,7 @@ mod search {
     #[derive(ToSchema, IntoParams, Validate, Deserialize)]
     #[into_params(parameter_in = Query)]
     pub struct Params {
-        #[garde(range(min = 1))]
+        #[garde(range(min = 1, max = 10_000))]
         #[serde(default = "Pagination::default_page")]
         page: i64,
         #[garde(range(min = 1, max = 50))]
@@ -165,6 +168,7 @@ mod search {
             &permissions,
             &user,
             super::BROWSE_PERMISSION,
+            super::BROWSE_BUCKET,
             super::BROWSE_LIMIT,
         )
         .await?;
@@ -234,6 +238,7 @@ mod categories {
             &permissions,
             &user,
             super::BROWSE_PERMISSION,
+            super::BROWSE_BUCKET,
             super::BROWSE_LIMIT,
         )
         .await?;
@@ -287,6 +292,7 @@ mod projects {
             &permissions,
             &user,
             super::BROWSE_PERMISSION,
+            super::BROWSE_BUCKET,
             super::BROWSE_LIMIT,
         )
         .await?;
@@ -346,6 +352,7 @@ mod project {
             &permissions,
             &user,
             super::BROWSE_PERMISSION,
+            super::BROWSE_BUCKET,
             super::BROWSE_LIMIT,
         )
         .await?;
@@ -406,12 +413,14 @@ mod files {
             &permissions,
             &user,
             super::BROWSE_PERMISSION,
+            super::BROWSE_BUCKET,
             super::BROWSE_LIMIT,
         )
         .await?;
         let id = crate::curseforge::parse_id(&project)?;
-        // Validates the loader names; files list them by name.
-        super::loader_types(params.loaders.as_deref())?;
+        let mut loader_ids = super::loader_types(params.loaders.as_deref())?;
+        loader_ids.sort_unstable();
+        loader_ids.dedup();
         let loaders: Vec<String> = params
             .loaders
             .unwrap_or_default()
@@ -421,11 +430,48 @@ mod files {
             .collect();
         let game_version = super::filled(params.game_version);
 
-        let files = crate::curseforge::versions(&state, &key, id)
-            .await?
+        let all_files = match loader_ids.as_slice() {
+            [] => {
+                crate::curseforge::versions(&state, &key, id, game_version.as_deref(), None).await?
+            }
+            [loader_id] => {
+                crate::curseforge::versions(
+                    &state,
+                    &key,
+                    id,
+                    game_version.as_deref(),
+                    Some(*loader_id),
+                )
+                .await?
+            }
+            many => {
+                let groups = futures_util::future::try_join_all(many.iter().map(|&loader_id| {
+                    crate::curseforge::versions(
+                        &state,
+                        &key,
+                        id,
+                        game_version.as_deref(),
+                        Some(loader_id),
+                    )
+                }))
+                .await?;
+                let mut seen = std::collections::HashSet::new();
+                let mut merged: Vec<ModVersion> = groups
+                    .into_iter()
+                    .flatten()
+                    .filter(|file| seen.insert(file.id.clone()))
+                    .collect();
+                merged.sort_by(|a, b| b.published.cmp(&a.published));
+                merged
+            }
+        };
+
+        let files = all_files
             .into_iter()
             .filter(|file| {
-                loaders.is_empty() || file.loaders.iter().any(|loader| loaders.contains(loader))
+                loaders.is_empty()
+                    || file.loaders.is_empty()
+                    || file.loaders.iter().any(|loader| loaders.contains(loader))
             })
             .filter(|file| {
                 game_version
@@ -477,6 +523,7 @@ mod file {
             &permissions,
             &user,
             super::BROWSE_PERMISSION,
+            super::BROWSE_BUCKET,
             super::BROWSE_LIMIT,
         )
         .await?;
@@ -532,6 +579,7 @@ mod fingerprints {
             &permissions,
             &user,
             super::IDENTIFY_PERMISSION,
+            super::IDENTIFY_BUCKET,
             super::IDENTIFY_LIMIT,
         )
         .await?;

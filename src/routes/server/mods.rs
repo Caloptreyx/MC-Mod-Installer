@@ -7,13 +7,17 @@ mod get {
     use serde_json::Value;
     use shared::{
         ApiError, GetState,
-        models::{server::GetServer, user::GetPermissionManager},
+        models::{
+            server::GetServer,
+            user::{GetPermissionManager, GetUser},
+        },
         response::{ApiResponse, ApiResponseResult},
     };
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use utoipa::ToSchema;
 
     const MODS_DIRECTORY: &str = "mods";
+    const LIMIT: u64 = 30;
     const MODPACK_MARKER: &str = ".modpack-installer.json";
     const MAX_MARKER_SIZE: u64 = 2 * 1024 * 1024;
     const MAX_PAGES: u64 = 50;
@@ -161,7 +165,12 @@ mod get {
             }
             for result in futures_util::future::join_all(calls).await {
                 match result {
-                    Ok(response) => hashes.extend(response.fingerprints),
+                    Ok(response) => {
+                        for (key, hash) in response.fingerprints {
+                            let normalized = key.trim_start_matches('/');
+                            hashes.insert(compact_str::CompactString::from(normalized), hash);
+                        }
+                    }
                     Err(err) => tracing::warn!(%server, "failed to fingerprint mods: {err:?}"),
                 }
             }
@@ -169,22 +178,10 @@ mod get {
         hashes
     }
 
-    /// The hash Wings reported for `path`, also accepting keys with a leading slash.
-    fn lookup<'a>(
-        hashes: &'a HashMap<compact_str::CompactString, compact_str::CompactString>,
-        path: &str,
-    ) -> Option<&'a compact_str::CompactString> {
-        hashes.get(path).or_else(|| {
-            hashes
-                .iter()
-                .find(|(key, _)| key.trim_start_matches('/') == path)
-                .map(|(_, hash)| hash)
-        })
-    }
-
     #[utoipa::path(get, path = "/", responses(
         (status = OK, body = inline(Response)),
         (status = UNAUTHORIZED, body = ApiError),
+        (status = TOO_MANY_REQUESTS, body = ApiError),
     ), params(
         (
             "server" = uuid::Uuid,
@@ -195,9 +192,10 @@ mod get {
     pub async fn route(
         state: GetState,
         permissions: GetPermissionManager,
+        user: GetUser,
         mut server: GetServer,
     ) -> ApiResponseResult {
-        permissions.has_server_permission("files.read")?;
+        super::super::authorize(&state, &permissions, &user, "files.read", "mods", LIMIT).await?;
 
         let read_content = permissions
             .has_server_permission("files.read-content")
@@ -286,7 +284,10 @@ mod get {
                 .map(|m| mod_path(&m.file_name))
                 .collect();
 
+            let mut cache_dirty = false;
             if !missing.is_empty() {
+                let missing_set: HashSet<compact_str::CompactString> =
+                    missing.iter().cloned().collect();
                 let (sha1_hashes, curseforge_hashes) = tokio::join!(
                     fingerprints(
                         &client,
@@ -303,18 +304,22 @@ mod get {
                         wings_api::Algorithm::Curseforge,
                     ),
                 );
-                for m in mods.iter().filter(|m| !m.too_large) {
+                for m in mods.iter_mut().filter(|m| !m.too_large) {
                     let path = mod_path(&m.file_name);
-                    if !missing.contains(&path) {
+                    if !missing_set.contains(&path) {
                         continue;
                     }
-                    let sha1 = lookup(&sha1_hashes, &path)
+                    let sha1 = sha1_hashes
+                        .get(path.as_str())
                         .map(|hash| hash.as_str().to_ascii_lowercase())
                         .filter(|hash| hash.len() == 40);
-                    let fingerprint: Option<u64> = lookup(&curseforge_hashes, &path)
+                    let fingerprint: Option<u64> = curseforge_hashes
+                        .get(path.as_str())
                         .and_then(|value| value.trim().parse().ok());
-                    // A failed call is not cached, so the next load tries again.
-                    if sha1.is_some() || fingerprint.is_some() {
+                    m.sha1 = sha1.as_deref().map(compact_str::CompactString::from);
+                    m.fingerprint = fingerprint;
+                    // Only cache complete hash pairs so partial transient failures retry next load.
+                    if sha1.is_some() && fingerprint.is_some() {
                         cache.insert(
                             m.file_name.to_string(),
                             CachedHash {
@@ -324,13 +329,34 @@ mod get {
                                 fingerprint,
                             },
                         );
+                        cache_dirty = true;
                     }
                 }
+            }
 
-                // Keep the cache to what the folder holds now.
-                let listed: std::collections::HashSet<&str> =
-                    mods.iter().map(|m| m.file_name.as_str()).collect();
+            for m in &mut mods {
+                if m.sha1.is_none()
+                    && m.fingerprint.is_none()
+                    && let Some(cached) = cache.get(m.file_name.as_str())
+                    && current(m, cached)
+                {
+                    m.sha1 = cached.sha1.as_deref().map(compact_str::CompactString::from);
+                    m.fingerprint = cached.fingerprint;
+                }
+            }
+
+            // Do not evict entries hidden from a subuser out of the shared server hash cache.
+            let has_ignored = ignored.as_ref().is_some_and(|list| !list.is_empty());
+            if !has_ignored {
+                let listed: HashSet<&str> = mods.iter().map(|m| m.file_name.as_str()).collect();
+                let before = cache.len();
                 cache.retain(|name, _| listed.contains(name.as_str()));
+                if cache.len() != before {
+                    cache_dirty = true;
+                }
+            }
+
+            if cache_dirty {
                 match serde_json::to_vec(&cache) {
                     Ok(bytes) => {
                         if let Err(err) =
@@ -340,16 +366,6 @@ mod get {
                         }
                     }
                     Err(err) => tracing::warn!("failed to encode the hash cache: {err}"),
-                }
-            }
-
-            for m in &mut mods {
-                if let Some(cached) = cache.get(m.file_name.as_str())
-                    && cached.size == m.size
-                    && cached.modified == m.modified.timestamp()
-                {
-                    m.sha1 = cached.sha1.as_deref().map(compact_str::CompactString::from);
-                    m.fingerprint = cached.fingerprint;
                 }
             }
         }

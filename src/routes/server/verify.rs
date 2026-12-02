@@ -20,6 +20,9 @@ mod post {
 
     const MODS_DIRECTORY: &str = "mods";
     const LIMIT: u64 = 30;
+    /// Jars above this size are not hashed (matches `GET /mods` and protects Wings).
+    const MAX_HASH_SIZE: u64 = 256 * 1024 * 1024;
+    const MAX_FILENAME_BYTES: usize = 255;
 
     #[derive(ToSchema, Deserialize, Clone, Copy)]
     #[serde(rename_all = "lowercase")]
@@ -51,10 +54,55 @@ mod post {
     /// A single path segment without traversal, separators or control characters.
     pub fn single_segment(name: &str) -> bool {
         !name.is_empty()
+            && name.len() <= MAX_FILENAME_BYTES
             && name != "."
             && name != ".."
             && !name.contains(['/', '\\'])
             && !name.chars().any(char::is_control)
+    }
+
+    /// Restricts verification to mod jars (`.jar` / `.jar.disabled`) and temporary upload files
+    /// (`.mcmi-upload-*.tmp`) within filesystem byte-length limits.
+    pub fn valid_mod_file(name: &str) -> bool {
+        if !single_segment(name) {
+            return false;
+        }
+        if let Some(rest) = name
+            .strip_prefix(".mcmi-upload-")
+            .and_then(|s| s.strip_suffix(".tmp"))
+        {
+            return !rest.is_empty()
+                && rest
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        }
+        if name.starts_with('.') {
+            return false;
+        }
+        let lower = name.to_ascii_lowercase();
+        (lower.ends_with(".jar") && lower.len() > ".jar".len())
+            || (lower.ends_with(".jar.disabled") && lower.len() > ".jar.disabled".len())
+    }
+
+    /// Validates that `expected` has the exact format and length required for `algorithm`.
+    pub fn valid_expected(algorithm: Algorithm, expected: &str) -> bool {
+        let trimmed = expected.trim();
+        let hex_len =
+            |len: usize| trimmed.len() == len && trimmed.bytes().all(|b| b.is_ascii_hexdigit());
+        match algorithm {
+            Algorithm::Sha1 => hex_len(40),
+            Algorithm::Sha256 => hex_len(64),
+            Algorithm::Sha512 => hex_len(128),
+            Algorithm::Curseforge => {
+                !trimmed.is_empty()
+                    && trimmed.bytes().all(|b| b.is_ascii_digit())
+                    && trimmed.parse::<u64>().is_ok()
+            }
+        }
+    }
+
+    pub fn within_hash_limit(size: u64) -> bool {
+        size <= MAX_HASH_SIZE
     }
 
     fn same(algorithm: Algorithm, actual: &str, expected: &str) -> bool {
@@ -72,6 +120,7 @@ mod post {
         (status = BAD_REQUEST, body = ApiError),
         (status = UNAUTHORIZED, body = ApiError),
         (status = NOT_FOUND, body = ApiError),
+        (status = PAYLOAD_TOO_LARGE, body = ApiError),
         (status = TOO_MANY_REQUESTS, body = ApiError),
     ), params(
         (
@@ -96,9 +145,22 @@ mod post {
                 .with_status(StatusCode::BAD_REQUEST)
                 .ok();
         }
-        if !single_segment(&data.file) {
-            return ApiResponse::error("the file must be directly inside mods/")
+        if !valid_mod_file(&data.file) {
+            return ApiResponse::error(
+                "the file must be a mod jar or upload temp file directly inside mods/",
+            )
+            .with_status(StatusCode::BAD_REQUEST)
+            .ok();
+        }
+        if !valid_expected(data.algorithm, &data.expected) {
+            return ApiResponse::error("expected hash does not match the selected algorithm")
                 .with_status(StatusCode::BAD_REQUEST)
+                .ok();
+        }
+
+        if server.is_ignored(MODS_DIRECTORY, true) {
+            return ApiResponse::error("file not found")
+                .with_status(StatusCode::NOT_FOUND)
                 .ok();
         }
 
@@ -109,24 +171,61 @@ mod post {
                 .ok();
         }
 
+        let ignored = server.0.subuser_ignored_files.clone();
+        let client = server
+            .node
+            .fetch_cached(&state.database)
+            .await?
+            .api_client(&state.database)
+            .await?
+            .ignoring(ignored.clone().unwrap_or_default());
+
+        let stat = match client
+            .post_servers_server_files_stat(
+                server.uuid,
+                &wings_api::servers_server_files_stat::post::RequestBody {
+                    root: MODS_DIRECTORY.into(),
+                    files: vec![data.file.as_str().into()],
+                },
+            )
+            .await
+        {
+            Ok(response) => response.entries,
+            Err(wings_api::client::ApiHttpError::Http(StatusCode::NOT_FOUND, _)) => {
+                return ApiResponse::error("file not found")
+                    .with_status(StatusCode::NOT_FOUND)
+                    .ok();
+            }
+            Err(err) => return Err(err.into()),
+        };
+
+        let Some(entry) = stat
+            .into_iter()
+            .find(|entry| entry.name == data.file && entry.file && !entry.directory)
+        else {
+            return ApiResponse::error("file not found")
+                .with_status(StatusCode::NOT_FOUND)
+                .ok();
+        };
+        if !within_hash_limit(entry.size) {
+            return ApiResponse::error("file is too large to verify")
+                .with_status(StatusCode::PAYLOAD_TOO_LARGE)
+                .ok();
+        }
+
         let algorithm = match data.algorithm {
             Algorithm::Sha1 => wings_api::Algorithm::Sha1,
             Algorithm::Sha256 => wings_api::Algorithm::Sha256,
             Algorithm::Sha512 => wings_api::Algorithm::Sha512,
             Algorithm::Curseforge => wings_api::Algorithm::Curseforge,
         };
-        let fingerprints = match server
-            .node
-            .fetch_cached(&state.database)
-            .await?
-            .api_client(&state.database)
-            .await?
+        let fingerprints = match client
             .get_servers_server_files_fingerprints(
                 server.uuid,
                 &wings_api::servers_server_files_fingerprints::get::Query {
                     algorithm: Some(algorithm),
                     files: Some(vec![path.as_str().into()]),
-                    ignored: server.0.subuser_ignored_files.clone(),
+                    ignored,
                     ..Default::default()
                 },
             )
@@ -162,8 +261,9 @@ mod post {
 
         #[test]
         fn names_and_hashes() {
-            assert!(single_segment("sodium-fabric-0.6.13+mc1.21.1.jar"));
-            assert!(single_segment(".mcmi-upload-abc.tmp"));
+            assert!(valid_mod_file("sodium-fabric-0.6.13+mc1.21.1.jar"));
+            assert!(valid_mod_file("sodium.jar.disabled"));
+            assert!(valid_mod_file(".mcmi-upload-0123abcd.tmp"));
             for bad in [
                 "",
                 ".",
@@ -172,9 +272,35 @@ mod post {
                 "sub/a.jar",
                 "a\\b.jar",
                 "a\nb.jar",
+                ".jar",
+                ".jar.disabled",
+                ".hidden.jar",
+                "server.properties",
+                "world.tar.gz",
+                ".mcmi-upload-.tmp",
+                ".mcmi-upload-../a.tmp",
+                &format!("{}.jar", "ä".repeat(130)),
             ] {
-                assert!(!single_segment(bad), "{bad:?}");
+                assert!(!valid_mod_file(bad), "{bad:?} should be rejected");
             }
+
+            let sha1 = "0123456789abcdef0123456789abcdef01234567";
+            let sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+            let sha512 = format!("{sha256}{sha256}");
+            assert!(valid_expected(Algorithm::Sha1, sha1));
+            assert!(valid_expected(Algorithm::Sha1, &sha1.to_uppercase()));
+            assert!(!valid_expected(Algorithm::Sha1, "abcdef"));
+            assert!(!valid_expected(Algorithm::Sha1, &sha1.replace('0', "z")));
+            assert!(valid_expected(Algorithm::Sha256, sha256));
+            assert!(!valid_expected(Algorithm::Sha256, sha1));
+            assert!(valid_expected(Algorithm::Sha512, &sha512));
+            assert!(!valid_expected(Algorithm::Sha512, sha256));
+            assert!(valid_expected(Algorithm::Curseforge, "3000000000"));
+            assert!(!valid_expected(Algorithm::Curseforge, "+3000000000"));
+            assert!(!valid_expected(Algorithm::Curseforge, "not-a-number"));
+
+            assert!(within_hash_limit(MAX_HASH_SIZE));
+            assert!(!within_hash_limit(MAX_HASH_SIZE + 1));
 
             assert!(same(Algorithm::Sha1, "ABCDEF", " abcdef"));
             assert!(!same(Algorithm::Sha512, "abc", "abd"));
