@@ -22,6 +22,7 @@ import type { Confidence, DetectionSource, Evidence, ServerEnvironment } from '.
 import { useModEnvironment } from '../hooks/useModEnvironment.ts';
 import { loaderLabel, SOFTWARE, type Software } from '../lib/constants.ts';
 import { clearOverride, saveOverride } from '../lib/modActions.ts';
+import { isValidLoaderVersion, isValidMinecraftVersion } from '../lib/versions.ts';
 import { useExtTranslations } from '../translations.ts';
 
 const CONFIDENCE_COLORS: Record<Confidence, string> = { high: 'green', medium: 'yellow', low: 'gray' };
@@ -119,13 +120,24 @@ function OverrideForm({ environment, onDone }: { environment: ServerEnvironment;
   );
   const [saving, setSaving] = useState(false);
 
+  const trimmedMinecraft = minecraftVersion.trim();
+  const trimmedLoader = loaderVersion.trim();
+  const minecraftError =
+    trimmedMinecraft.length > 0 && !isValidMinecraftVersion(trimmedMinecraft)
+      ? tExt('pages.server.mods.environment.override.invalidMinecraftVersion', {})
+      : null;
+  const loaderError =
+    trimmedLoader.length > 0 && !isValidLoaderVersion(trimmedLoader)
+      ? tExt('pages.server.mods.environment.override.invalidLoaderVersion', {})
+      : null;
+
   const save = () => {
-    if (!software) return;
+    if (!software || minecraftError || loaderError) return;
     setSaving(true);
     saveOverride(serverUuid, {
       software,
-      minecraftVersion: minecraftVersion.trim() || null,
-      loaderVersion: loaderVersion.trim() || null,
+      minecraftVersion: trimmedMinecraft || null,
+      loaderVersion: trimmedLoader || null,
     })
       .then(async () => {
         await refresh();
@@ -150,19 +162,21 @@ function OverrideForm({ environment, onDone }: { environment: ServerEnvironment;
         label={tExt('pages.server.mods.environment.minecraftVersion', {})}
         placeholder='1.21.1'
         value={minecraftVersion}
+        error={minecraftError}
         onChange={(event) => setMinecraftVersion(event.currentTarget.value)}
       />
       <TextInput
         label={tExt('pages.server.mods.environment.loaderVersion', {})}
         placeholder='0.16.5'
         value={loaderVersion}
+        error={loaderError}
         onChange={(event) => setLoaderVersion(event.currentTarget.value)}
       />
       <ModalFooter>
-        <Button loading={saving} disabled={!software} onClick={save}>
+        <Button loading={saving} disabled={!software || !!minecraftError || !!loaderError} onClick={save}>
           {t('common.button.save', {})}
         </Button>
-        <Button variant='default' onClick={onDone}>
+        <Button variant='default' disabled={saving} onClick={onDone}>
           {t('common.button.cancel', {})}
         </Button>
       </ModalFooter>
@@ -274,17 +288,18 @@ export default function ServerSoftwareModal({ opened, onClose }: { opened: boole
                 {tExt('pages.server.mods.environment.override.set', {})}
               </Button>
             )}
-            {environment.override && canDelete && (
-              <Button
-                variant='default'
-                color='red'
-                leftSection={<FontAwesomeIcon icon={faEraser} />}
-                loading={clearing}
-                onClick={doClear}
-              >
-                {tExt('pages.server.mods.environment.override.clear', {})}
-              </Button>
-            )}
+            {(environment.override || environment.evidence.some((evidence) => evidence.source === 'override')) &&
+              canDelete && (
+                <Button
+                  variant='default'
+                  color='red'
+                  leftSection={<FontAwesomeIcon icon={faEraser} />}
+                  loading={clearing}
+                  onClick={doClear}
+                >
+                  {tExt('pages.server.mods.environment.override.clear', {})}
+                </Button>
+              )}
           </ModalFooter>
         </Stack>
       )}

@@ -11,6 +11,7 @@ import {
   sortNewestFirst,
 } from '../lib/catalog.ts';
 import { modInstallerQueryKey } from '../lib/constants.ts';
+import { canDownload } from '../lib/modActions.ts';
 import { preferredVersion } from '../lib/versions.ts';
 
 export interface DependencyEntry {
@@ -33,23 +34,43 @@ async function resolve(
   if (version.source === 'modrinth') {
     // Modrinth may name only the version; its project comes with it.
     const pinned = new Map<string, ModVersion>();
+    const pinnedByVersionId = new Map<string, ModVersion>();
     for (const dependency of relevant) {
       if (!dependency.projectId && dependency.versionId) {
-        const pinnedVersion = fromModrinthVersion(await getVersion(dependency.versionId));
-        pinned.set(pinnedVersion.projectId, pinnedVersion);
+        try {
+          const pinnedVersion = fromModrinthVersion(await getVersion(dependency.versionId));
+          pinned.set(pinnedVersion.projectId, pinnedVersion);
+          pinnedByVersionId.set(pinnedVersion.id, pinnedVersion);
+        } catch {
+          // A deleted or unavailable dependency version shouldn't abort the rest.
+        }
       }
     }
+
+    const seen = new Set<string>();
     const entries = relevant.flatMap((dependency) => {
       const projectId =
-        dependency.projectId ?? [...pinned.values()].find((v) => v.id === dependency.versionId)?.projectId;
-      return projectId ? [{ ...dependency, projectId }] : [];
+        dependency.projectId ??
+        (dependency.versionId ? pinnedByVersionId.get(dependency.versionId)?.projectId : undefined);
+      if (!projectId || projectId === version.projectId) return [];
+      const dedupeKey = `${dependency.relation}:${projectId}`;
+      if (seen.has(dedupeKey)) return [];
+      seen.add(dedupeKey);
+      return [{ ...dependency, projectId }];
     });
-    const projects = new Map(
-      (await getProjects([...new Set(entries.map((entry) => entry.projectId))])).map((project) => [
-        project.id,
-        fromModrinthProject(project),
-      ]),
-    );
+    if (entries.length === 0) return [];
+
+    const uniqueIds = [...new Set(entries.map((entry) => entry.projectId))];
+    const projects = new Map<string, ModSummary>();
+    for (let start = 0; start < uniqueIds.length; start += 100) {
+      try {
+        for (const project of await getProjects(uniqueIds.slice(start, start + 100))) {
+          projects.set(project.id, fromModrinthProject(project));
+        }
+      } catch {
+        // Continue with any projects that loaded.
+      }
+    }
 
     const resolved: DependencyEntry[] = [];
     for (const entry of entries) {
@@ -57,18 +78,25 @@ async function resolve(
       if (!project) continue;
       let candidate: ModVersion | null = null;
       if (entry.relation === 'required') {
-        if (entry.versionId) {
-          candidate = pinned.get(entry.projectId) ?? fromModrinthVersion(await getVersion(entry.versionId));
-        } else {
-          const versions = sortNewestFirst(
-            (
-              await getProjectVersions(entry.projectId, {
-                loaders,
-                gameVersions: minecraftVersion ? [minecraftVersion] : undefined,
-              })
-            ).map(fromModrinthVersion),
-          );
-          candidate = preferredVersion(versions, true) ?? null;
+        try {
+          if (entry.versionId) {
+            candidate =
+              pinnedByVersionId.get(entry.versionId) ??
+              pinned.get(entry.projectId) ??
+              fromModrinthVersion(await getVersion(entry.versionId));
+          } else {
+            const versions = sortNewestFirst(
+              (
+                await getProjectVersions(entry.projectId, {
+                  loaders,
+                  gameVersions: minecraftVersion ? [minecraftVersion] : undefined,
+                })
+              ).map(fromModrinthVersion),
+            );
+            candidate = preferredVersion(versions, true) ?? null;
+          }
+        } catch {
+          candidate = null;
         }
       }
       resolved.push({ relation: entry.relation, project, version: candidate });
@@ -76,17 +104,41 @@ async function resolve(
     return resolved;
   }
 
-  const ids = [...new Set(relevant.flatMap((dependency) => (dependency.projectId ? [dependency.projectId] : [])))];
-  const projects = new Map((await getSummaries(serverUuid, ids)).map((project) => [project.id, project]));
+  const seen = new Set<string>();
+  const deduped = relevant.filter((dependency) => {
+    if (!dependency.projectId || dependency.projectId === version.projectId) return false;
+    const dedupeKey = `${dependency.relation}:${dependency.projectId}`;
+    if (seen.has(dedupeKey)) return false;
+    seen.add(dedupeKey);
+    return true;
+  });
+  if (deduped.length === 0) return [];
+
+  const ids = [...new Set(deduped.map((dependency) => dependency.projectId!))];
+  const projects = new Map<string, ModSummary>();
+  for (let start = 0; start < ids.length; start += 50) {
+    try {
+      for (const project of await getSummaries(serverUuid, ids.slice(start, start + 50))) {
+        projects.set(project.id, project);
+      }
+    } catch {
+      // Continue with any summaries that loaded.
+    }
+  }
+
   const resolved: DependencyEntry[] = [];
-  for (const dependency of relevant) {
-    const project = dependency.projectId ? projects.get(dependency.projectId) : undefined;
+  for (const dependency of deduped) {
+    const project = projects.get(dependency.projectId!);
     if (!project) continue;
     let candidate: ModVersion | null = null;
     if (dependency.relation === 'required') {
-      const files = await getProjectFiles(serverUuid, project.id, { loaders, gameVersion: minecraftVersion });
-      const releases = files.filter((file) => file.channel === 'release');
-      candidate = releases.find((file) => file.downloadable) ?? releases[0] ?? files[0] ?? null;
+      try {
+        const files = await getProjectFiles(serverUuid, project.id, { loaders, gameVersion: minecraftVersion });
+        const releases = files.filter((file) => file.channel === 'release');
+        candidate = releases.find(canDownload) ?? releases[0] ?? files.find(canDownload) ?? files[0] ?? null;
+      } catch {
+        candidate = null;
+      }
     }
     resolved.push({ relation: dependency.relation, project, version: candidate });
   }

@@ -45,7 +45,7 @@ export default function ModVersionsTab({
 }) {
   const { t: tExt } = useExtTranslations();
   const { compare } = useGameVersions();
-  const { serverLoaders, minecraftVersion } = useModEnvironment();
+  const { loading: environmentLoading, serverLoaders, minecraftVersion } = useModEnvironment();
 
   const loaders = useMemo(
     () => [...new Set((versions ?? []).flatMap((version) => version.loaders))].sort(),
@@ -59,17 +59,20 @@ export default function ModVersionsTab({
   const [search, setSearch] = useState('');
   const [loader, setLoader] = useState<string | null>(null);
   const [gameVersion, setGameVersion] = useState<string | null>(null);
-  // Release versions only by default.
+  // Release versions only by default (auto-falls back to all for beta/alpha-only mods).
   const [channel, setChannel] = useState<string>('release');
   const [page, setPage] = useState(1);
 
-  // Default the filters to the detected environment when the mod supports it.
+  // Default the filters to the detected environment once both versions and environment are ready.
   useEffect(() => {
-    if (!versions || loader !== null) return;
+    if (!versions || environmentLoading || loader !== null) return;
 
+    if (versions.length > 0 && !versions.some((version) => version.channel === 'release')) {
+      setChannel(ALL);
+    }
     setLoader(serverLoaders.find((serverLoader) => loaders.includes(serverLoader)) ?? ALL);
     setGameVersion(minecraftVersion && gameVersions.includes(minecraftVersion) ? minecraftVersion : ALL);
-  }, [versions, serverLoaders, minecraftVersion]);
+  }, [versions, environmentLoading, loader, serverLoaders, minecraftVersion, loaders, gameVersions]);
 
   useEffect(() => setPage(1), [search, loader, gameVersion, channel]);
 

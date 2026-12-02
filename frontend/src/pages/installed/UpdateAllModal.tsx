@@ -1,8 +1,13 @@
+import { faArrowUp, faTriangleExclamation } from '@fortawesome/free-solid-svg-icons';
+import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
+import { ScrollArea } from '@mantine/core';
 import { useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import { httpErrorToHuman } from '@/api/axios.ts';
 import Button from '@/elements/buttons/Button.tsx';
+import Badge from '@/elements/data-display/Badge.tsx';
 import Alert from '@/elements/feedback/Alert.tsx';
+import Spinner from '@/elements/feedback/Spinner.tsx';
 import Checkbox from '@/elements/input/Checkbox.tsx';
 import Group from '@/elements/layout/Group.tsx';
 import Stack from '@/elements/layout/Stack.tsx';
@@ -13,10 +18,13 @@ import { useToast } from '@/providers/ToastProvider.tsx';
 import { useTranslations } from '@/providers/TranslationProvider.tsx';
 import { useServerStore } from '@/stores/server.ts';
 import type { InstalledMod } from '../../hooks/useInstalledMods.ts';
+import { markRestartNeeded } from '../../hooks/useRestartReminder.ts';
 import { modInstallerQueryKey } from '../../lib/constants.ts';
-import { canDownload, installVersion } from '../../lib/modActions.ts';
+import { canDownload, installVersion, ModActionError, targetName } from '../../lib/modActions.ts';
 import { useExtTranslations } from '../../translations.ts';
 import { modDisplayName } from './InstalledModRow.tsx';
+
+type ItemOutcome = { state: 'done' } | { state: 'failed'; message: string; rateLimited: boolean };
 
 /**
  * Review step before updating several mods: everything is listed, pack mods start unchecked,
@@ -33,6 +41,39 @@ export default function UpdateAllModal({
   mods: InstalledMod[];
   fileNames: ReadonlySet<string>;
 }) {
+  const { t: tExt } = useExtTranslations();
+  const [running, setRunning] = useState(false);
+
+  return (
+    <Modal
+      opened={opened}
+      onClose={running ? () => {} : onClose}
+      closeOnClickOutside={!running}
+      closeOnEscape={!running}
+      withCloseButton={!running}
+      size='lg'
+      title={tExt('pages.server.mods.updateAll.title', {})}
+    >
+      {opened && (
+        <UpdateAllForm mods={mods} fileNames={fileNames} running={running} setRunning={setRunning} onClose={onClose} />
+      )}
+    </Modal>
+  );
+}
+
+function UpdateAllForm({
+  mods,
+  fileNames,
+  running,
+  setRunning,
+  onClose,
+}: {
+  mods: InstalledMod[];
+  fileNames: ReadonlySet<string>;
+  running: boolean;
+  setRunning: (running: boolean) => void;
+  onClose: () => void;
+}) {
   const { t } = useTranslations();
   const { t: tExt } = useExtTranslations();
   const { addToast } = useToast();
@@ -40,23 +81,43 @@ export default function UpdateAllModal({
   const serverUuid = useServerStore((state) => state.server.uuid);
 
   const candidates = mods.filter((mod) => mod.update);
-  const [selected, setSelected] = useState<Set<string>>(
-    () => new Set(candidates.filter((mod) => !mod.fromPack && canDownload(mod.update!)).map((mod) => mod.fileName)),
-  );
+  // Track explicit user overrides so late-arriving CurseForge updates are picked up automatically.
+  const [overrides, setOverrides] = useState<Map<string, boolean>>(() => new Map());
+  const [outcomes, setOutcomes] = useState<Map<string, ItemOutcome>>(() => new Map());
   const [status, setStatus] = useState<string | null>(null);
-  const [failures, setFailures] = useState<string[]>([]);
-  const [running, setRunning] = useState(false);
+  const [rateLimitedNotice, setRateLimitedNotice] = useState(false);
+
+  const isSelected = (mod: InstalledMod): boolean => {
+    if (!mod.update || !canDownload(mod.update)) return false;
+    if (outcomes.get(mod.fileName)?.state === 'done') return false;
+    const override = overrides.get(mod.fileName);
+    return override !== undefined ? override : !mod.fromPack;
+  };
+
+  const toRun = candidates.filter(isSelected);
+  const hasFailures = [...outcomes.values()].some((outcome) => outcome.state === 'failed');
 
   const run = async () => {
+    if (toRun.length === 0) return;
     setRunning(true);
-    setFailures([]);
+    setRateLimitedNotice(false);
+    // Clear previous failures on items being retried so progress stays legible.
+    setOutcomes((previous) => {
+      const next = new Map(previous);
+      for (const mod of toRun) {
+        if (next.get(mod.fileName)?.state === 'failed') next.delete(mod.fileName);
+      }
+      return next;
+    });
+
     const names = new Set(fileNames);
     let done = 0;
-    const failed: string[] = [];
+    let failedCount = 0;
+    let hitRateLimit = false;
 
-    for (const mod of candidates.filter((candidate) => selected.has(candidate.fileName))) {
+    for (const mod of toRun) {
       const name = modDisplayName(mod);
-      setStatus(tExt('pages.server.mods.updateAll.progress', { mod: name, done, total: selected.size }));
+      setStatus(tExt('pages.server.mods.updateAll.progress', { mod: name, done, total: toRun.length }));
       try {
         await installVersion(serverUuid, mod.update!, {
           replacing: mod,
@@ -64,81 +125,119 @@ export default function UpdateAllModal({
           onWait: (seconds) => setStatus(tExt('pages.server.mods.installModal.waiting', { seconds, mod: name })),
         });
         names.delete(mod.fileName);
-        if (mod.update!.file) names.add(mod.update!.file.filename);
+        if (mod.update!.file) names.add(targetName(mod.update!.file, mod));
+        setOutcomes((previous) => new Map(previous).set(mod.fileName, { state: 'done' }));
         done++;
       } catch (error) {
-        failed.push(`${name}: ${httpErrorToHuman(error)}`);
+        const message = httpErrorToHuman(error);
+        const rateLimited = error instanceof ModActionError && error.rateLimited;
+        setOutcomes((previous) => new Map(previous).set(mod.fileName, { state: 'failed', message, rateLimited }));
+        failedCount++;
+        if (rateLimited) {
+          hitRateLimit = true;
+          setRateLimitedNotice(true);
+          break;
+        }
       }
     }
 
     setRunning(false);
     setStatus(null);
-    setFailures(failed);
+    if (done > 0) {
+      markRestartNeeded(serverUuid);
+    }
     queryClient.invalidateQueries({ queryKey: modInstallerQueryKey('mods', serverUuid) });
     addToast(
-      tExt('pages.server.mods.updateAll.done', { done, total: done + failed.length }),
-      failed.length ? 'warning' : 'success',
+      tExt('pages.server.mods.updateAll.done', { done, total: toRun.length }),
+      failedCount > 0 || hitRateLimit ? 'warning' : 'success',
     );
-    if (failed.length === 0) onClose();
+    if (failedCount === 0 && !hitRateLimit) onClose();
   };
 
   return (
-    <Modal
-      opened={opened}
-      onClose={running ? () => {} : onClose}
-      size='lg'
-      title={tExt('pages.server.mods.updateAll.title', {})}
-    >
-      <Stack gap='sm'>
-        <Text size='sm'>{tExt('pages.server.mods.updateAll.description', {})}</Text>
-        {candidates.map((mod) => {
-          const downloadable = canDownload(mod.update!);
-          return (
-            <Group key={mod.fileName} justify='space-between' wrap='nowrap' gap='xs'>
-              <Checkbox
-                label={modDisplayName(mod)}
-                description={mod.fromPack ? tExt('pages.server.mods.updateAll.packMod', {}) : undefined}
-                checked={selected.has(mod.fileName)}
-                disabled={running || !downloadable}
-                onChange={(event) => {
-                  const next = new Set(selected);
-                  if (event.currentTarget.checked) next.add(mod.fileName);
-                  else next.delete(mod.fileName);
-                  setSelected(next);
-                }}
-              />
-              <Text size='xs' c='dimmed' ta='right'>
-                <Code>{mod.version?.versionNumber ?? mod.fileName}</Code> →{' '}
-                {downloadable ? <Code>{mod.update!.versionNumber}</Code> : tExt('pages.server.mods.manualDownload', {})}
-              </Text>
-            </Group>
-          );
-        })}
-        {status && (
+    <Stack gap='sm'>
+      <Text size='sm'>{tExt('pages.server.mods.updateAll.description', {})}</Text>
+
+      <ScrollArea.Autosize mah='calc(100dvh - 20rem)' type='auto' offsetScrollbars>
+        <Stack gap='sm'>
+          {candidates.map((mod) => {
+            const downloadable = canDownload(mod.update!);
+            const outcome = outcomes.get(mod.fileName);
+            const done = outcome?.state === 'done';
+            return (
+              <Group key={mod.fileName} justify='space-between' wrap='nowrap' gap='xs'>
+                <Checkbox
+                  label={modDisplayName(mod)}
+                  description={
+                    outcome?.state === 'failed'
+                      ? outcome.message
+                      : mod.fromPack
+                        ? tExt('pages.server.mods.updateAll.packMod', {})
+                        : undefined
+                  }
+                  checked={done || isSelected(mod)}
+                  disabled={running || !downloadable || done}
+                  onChange={(event) => {
+                    const checked = event.currentTarget.checked;
+                    setOverrides((previous) => new Map(previous).set(mod.fileName, checked));
+                  }}
+                />
+                <Group gap='xs' wrap='nowrap' style={{ flexShrink: 0 }}>
+                  <Text size='xs' c='dimmed' ta='right'>
+                    <Code>{mod.version?.versionNumber ?? mod.fileName}</Code> →{' '}
+                    {downloadable ? (
+                      <Code>{mod.update!.versionNumber}</Code>
+                    ) : (
+                      tExt('pages.server.mods.manualDownload', {})
+                    )}
+                  </Text>
+                  {done && (
+                    <Badge color='green' variant='light' size='xs'>
+                      {tExt('pages.server.mods.updateAll.updated', {})}
+                    </Badge>
+                  )}
+                  {outcome?.state === 'failed' && (
+                    <Badge color={outcome.rateLimited ? 'yellow' : 'red'} variant='light' size='xs'>
+                      {tExt('pages.server.mods.updateAll.failed', {})}
+                    </Badge>
+                  )}
+                </Group>
+              </Group>
+            );
+          })}
+        </Stack>
+      </ScrollArea.Autosize>
+
+      {status && (
+        <Group gap='xs'>
+          <Spinner size={14} />
           <Text size='sm' c='dimmed'>
             {status}
           </Text>
-        )}
-        {failures.length > 0 && (
-          <Alert color='red'>
-            <Stack gap={2}>
-              {failures.map((failure) => (
-                <Text key={failure} size='sm'>
-                  {failure}
-                </Text>
-              ))}
-            </Stack>
-          </Alert>
-        )}
-        <ModalFooter>
-          <Button loading={running} disabled={selected.size === 0} onClick={run}>
-            {tExt('pages.server.mods.updateAll.submit', { count: selected.size })}
-          </Button>
-          <Button variant='default' disabled={running} onClick={onClose}>
-            {t('common.button.cancel', {})}
-          </Button>
-        </ModalFooter>
-      </Stack>
-    </Modal>
+        </Group>
+      )}
+
+      {rateLimitedNotice && (
+        <Alert color='yellow' icon={<FontAwesomeIcon icon={faTriangleExclamation} />}>
+          {tExt('pages.server.mods.updateAll.rateLimited', {})}
+        </Alert>
+      )}
+
+      <ModalFooter>
+        <Button
+          leftSection={<FontAwesomeIcon icon={faArrowUp} />}
+          loading={running}
+          disabled={toRun.length === 0}
+          onClick={run}
+        >
+          {hasFailures || rateLimitedNotice
+            ? tExt('pages.server.mods.updateAll.retry', { count: toRun.length })
+            : tExt('pages.server.mods.updateAll.submit', { count: toRun.length })}
+        </Button>
+        <Button variant='default' disabled={running} onClick={onClose}>
+          {t('common.button.cancel', {})}
+        </Button>
+      </ModalFooter>
+    </Stack>
   );
 }

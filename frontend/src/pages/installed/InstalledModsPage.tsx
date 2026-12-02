@@ -2,20 +2,21 @@ import {
   faArrowsRotate,
   faArrowUp,
   faBoxArchive,
+  faCircleInfo,
   faCompass,
   faCubes,
   faMagnifyingGlass,
+  faTriangleExclamation,
 } from '@fortawesome/free-solid-svg-icons';
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
-import { Center } from '@mantine/core';
+import { Center, Skeleton } from '@mantine/core';
 import { useMediaQuery } from '@mantine/hooks';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router';
 import Button from '@/elements/buttons/Button.tsx';
 import Table from '@/elements/data-display/Table.tsx';
 import Alert from '@/elements/feedback/Alert.tsx';
 import EmptyState from '@/elements/feedback/EmptyState.tsx';
-import Spinner from '@/elements/feedback/Spinner.tsx';
 import TextInput from '@/elements/input/TextInput.tsx';
 import Group from '@/elements/layout/Group.tsx';
 import SegmentedControl from '@/elements/layout/SegmentedControl.tsx';
@@ -25,6 +26,7 @@ import { useServerCan } from '@/plugins/usePermissions.ts';
 import { useServerStore } from '@/stores/server.ts';
 import ModsPageLayout from '../../components/ModsPageLayout.tsx';
 import { useInstalledMods } from '../../hooks/useInstalledMods.ts';
+import { useRestartReminder } from '../../hooks/useRestartReminder.ts';
 import { serverModsPath } from '../../lib/constants.ts';
 import { useExtTranslations } from '../../translations.ts';
 import InstalledModRow, { modDisplayName } from './InstalledModRow.tsx';
@@ -36,12 +38,24 @@ export default function InstalledModsPage() {
   const { t: tExt } = useExtTranslations();
   const navigate = useNavigate();
   const uuidShort = useServerStore((state) => state.server.uuidShort);
-  const canSwitch = useServerCan(['files.create', 'files.delete'], false);
+  const canSwitch = useServerCan(['files.create', 'files.update', 'files.delete'], false);
   // Below this width the table's switch and menu would be off-screen; cards keep them reachable.
   const narrow = useMediaQuery('(max-width: 62em)');
 
-  const { mods, pack, fileNames, loading, identifying, checkingUpdates, error, identifyError, refreshing, refresh } =
-    useInstalledMods();
+  const {
+    mods,
+    pack,
+    fileNames,
+    loading,
+    identifying,
+    checkingUpdates,
+    error,
+    identifyError,
+    updateError,
+    refreshing,
+    refresh,
+  } = useInstalledMods();
+  const { needsRestart, dismiss: dismissRestart } = useRestartReminder();
 
   const [search, setSearch] = useState('');
   const [status, setStatus] = useState<StatusFilter>('all');
@@ -50,6 +64,14 @@ export default function InstalledModsPage() {
   const enabledCount = mods?.filter((mod) => mod.enabled).length ?? 0;
   const updateCount = mods?.filter((mod) => mod.update).length ?? 0;
   const issueCount = mods?.filter((mod) => mod.issues.length > 0).length ?? 0;
+
+  // Never leave the user on an orphaned filter tab once the last update or problem is resolved.
+  useEffect(() => {
+    if ((status === 'updates' && updateCount === 0) || (status === 'issues' && issueCount === 0)) {
+      setStatus('all');
+    }
+  }, [status, updateCount, issueCount]);
+
   const needle = search.trim().toLowerCase();
   const visibleMods = (mods ?? []).filter(
     (mod) =>
@@ -72,33 +94,65 @@ export default function InstalledModsPage() {
     </Button>
   );
 
+  const filterLabel = (value: StatusFilter) => {
+    if (value === 'updates') {
+      return tExt('pages.server.mods.installed.filter.updatesCount', { count: updateCount });
+    }
+    if (value === 'issues') {
+      return tExt('pages.server.mods.installed.filter.issuesCount', { count: issueCount });
+    }
+    return tExt(`pages.server.mods.installed.filter.${value}`, {});
+  };
+
   return (
     <ModsPageLayout>
-      {mods && updateCount > 0 && (
-        <UpdateAllModal
-          opened={updateAllOpen}
-          onClose={() => setUpdateAllOpen(false)}
-          mods={mods}
-          fileNames={fileNames}
-        />
-      )}
+      <UpdateAllModal
+        opened={updateAllOpen}
+        onClose={() => setUpdateAllOpen(false)}
+        mods={mods ?? []}
+        fileNames={fileNames}
+      />
 
-      {pack && (
-        <Alert color='violet' icon={<FontAwesomeIcon icon={faBoxArchive} />} mb='md'>
-          {pack.files
-            ? tExt('pages.server.mods.pack.banner', { pack: packName })
-            : tExt('pages.server.mods.pack.bannerNoFiles', { pack: packName })}
-        </Alert>
-      )}
+      <Stack gap='sm' mb='md'>
+        {needsRestart && (
+          <Alert
+            color='blue'
+            variant='light'
+            icon={<FontAwesomeIcon icon={faCircleInfo} />}
+            withCloseButton
+            onClose={dismissRestart}
+          >
+            {tExt('pages.server.mods.installed.restartHint', {})}
+          </Alert>
+        )}
 
-      {identifyError && (
-        <Alert color='yellow' mb='md'>
-          {tExt('pages.server.mods.installed.identifyFailed', { error: identifyError })}
-        </Alert>
-      )}
+        {pack && (
+          <Alert color='violet' icon={<FontAwesomeIcon icon={faBoxArchive} />}>
+            {pack.files
+              ? tExt('pages.server.mods.pack.banner', { pack: packName })
+              : tExt('pages.server.mods.pack.bannerNoFiles', { pack: packName })}
+          </Alert>
+        )}
+
+        {identifyError && (
+          <Alert color='yellow' icon={<FontAwesomeIcon icon={faTriangleExclamation} />}>
+            {tExt('pages.server.mods.installed.identifyFailed', { error: identifyError })}
+          </Alert>
+        )}
+
+        {updateError && (
+          <Alert color='yellow' icon={<FontAwesomeIcon icon={faTriangleExclamation} />}>
+            {tExt('pages.server.mods.installed.updateCheckFailed', { error: updateError })}
+          </Alert>
+        )}
+      </Stack>
 
       {loading ? (
-        <Spinner.Centered />
+        <Stack gap='sm'>
+          {Array.from({ length: 5 }, (_, index) => (
+            <Skeleton key={index} height={narrow ? 104 : 68} radius='md' />
+          ))}
+        </Stack>
       ) : mods && mods.length === 0 && !error ? (
         <EmptyState
           icon={faCubes}
@@ -129,7 +183,7 @@ export default function InstalledModsPage() {
                     )
                     .map((value) => ({
                       value,
-                      label: tExt(`pages.server.mods.installed.filter.${value}`, {}),
+                      label: filterLabel(value),
                     }))}
                 />
               </div>
@@ -156,7 +210,9 @@ export default function InstalledModsPage() {
               <Button
                 variant='default'
                 leftSection={<FontAwesomeIcon icon={faArrowsRotate} spin={refreshing} />}
-                onClick={refresh}
+                onClick={() => {
+                  void refresh();
+                }}
               >
                 {tExt('pages.server.mods.button.refresh', {})}
               </Button>

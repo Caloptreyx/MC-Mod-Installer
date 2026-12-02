@@ -1,6 +1,6 @@
-import type { ModSource } from './constants.ts';
+import { DISABLED_SUFFIX, type ModSource } from './constants.ts';
 
-/** Hosts mod downloads may come from; https only, exact host. */
+/** Hosts mod downloads may come from; https only, exact host, default port, no userinfo. */
 const DOWNLOAD_HOSTS: Record<ModSource, readonly string[]> = {
   modrinth: ['cdn.modrinth.com'],
   curseforge: ['edge.forgecdn.net', 'mediafilez.forgecdn.net'],
@@ -30,14 +30,35 @@ export function isSafeJarName(name: string): boolean {
   );
 }
 
-/** Whether `url` is an https download from the source's own CDN. */
+/** Whether `url` is an https download from the source's own CDN, with no custom port or userinfo. */
 export function isAllowedDownload(source: ModSource, url: string): boolean {
   try {
     const parsed = new URL(url);
-    return parsed.protocol === 'https:' && DOWNLOAD_HOSTS[source].includes(parsed.hostname);
+    return (
+      parsed.protocol === 'https:' &&
+      parsed.port === '' &&
+      parsed.username === '' &&
+      parsed.password === '' &&
+      DOWNLOAD_HOSTS[source].includes(parsed.hostname)
+    );
   } catch {
     return false;
   }
+}
+
+/**
+ * Computes the renamed filename for enabling/disabling a mod without ever mangling unexpected
+ * suffixes. Returns `null` when the file is already in the requested state.
+ */
+export function toggledModFileName(fileName: string, enabled: boolean): string | null {
+  const endsDisabled = fileName.toLowerCase().endsWith(DISABLED_SUFFIX);
+  if (enabled) {
+    if (!endsDisabled) return null;
+    const stripped = fileName.slice(0, fileName.length - DISABLED_SUFFIX.length);
+    return stripped.length > 0 ? stripped : null;
+  }
+  if (endsDisabled) return null;
+  return `${fileName}${DISABLED_SUFFIX}`;
 }
 
 /** Only http(s) links are rendered. */

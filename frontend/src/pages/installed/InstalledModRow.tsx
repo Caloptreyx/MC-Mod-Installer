@@ -8,13 +8,13 @@ import {
   faTrash,
 } from '@fortawesome/free-solid-svg-icons';
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
+import { UnstyledButton } from '@mantine/core';
 import { useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import { useNavigate } from 'react-router';
 import { httpErrorToHuman } from '@/api/axios.ts';
-import ActionIcon from '@/elements/ActionIcon.tsx';
+import ActionIcon from '@/elements/buttons/ActionIcon.tsx';
 import Button from '@/elements/buttons/Button.tsx';
-import Avatar from '@/elements/data-display/Avatar.tsx';
 import Badge from '@/elements/data-display/Badge.tsx';
 import Card from '@/elements/data-display/Card.tsx';
 import { TableData, TableRow } from '@/elements/data-display/Table.tsx';
@@ -36,6 +36,9 @@ import type { ModIssue } from '../../lib/issues.ts';
 import type { PackMarker } from '../../lib/schemas.ts';
 import ChannelBadge from '../../components/ChannelBadge.tsx';
 import InstallModModal from '../../components/InstallModModal.tsx';
+import ModIcon from '../../components/ModIcon.tsx';
+import ProviderMark from '../../components/ProviderMark.tsx';
+import { markRestartNeeded } from '../../hooks/useRestartReminder.ts';
 import { modInstallerQueryKey, projectPath } from '../../lib/constants.ts';
 import { stripJarExtension } from '../../lib/files.ts';
 import { canDownload, deleteMod, installVersion, setModEnabled } from '../../lib/modActions.ts';
@@ -73,13 +76,18 @@ function IssueBadges({ mod, packName }: { mod: InstalledMod; packName: string })
     }
   };
 
-  if (!mod.source && !mod.fromPack && mod.issues.length === 0) return null;
+  if (!mod.source && !mod.fromPack && mod.enabled && mod.issues.length === 0) return null;
 
   return (
     <Group gap={4} wrap='wrap'>
       {mod.source && (
         <Badge variant='default' size='xs'>
-          {mod.source === 'curseforge' ? 'CurseForge' : 'Modrinth'}
+          <ProviderMark source={mod.source} iconSize={11} />
+        </Badge>
+      )}
+      {!mod.enabled && (
+        <Badge variant='light' color='gray' size='xs'>
+          {tExt('pages.server.mods.installed.disabled', {})}
         </Badge>
       )}
       {mod.fromPack && (
@@ -118,7 +126,7 @@ export default function InstalledModRow({
   const server = useServerStore((state) => state.server);
 
   const canUpdate = useServerCan('files.update');
-  const canSwitch = useServerCan(['files.create', 'files.delete'], false);
+  const canSwitch = useServerCan(['files.create', 'files.update', 'files.delete'], false);
   const canDelete = useServerCan('files.delete');
 
   const [openModal, setOpenModal] = useState<'switch' | 'delete' | 'update' | 'manualUpdate' | null>(null);
@@ -130,11 +138,19 @@ export default function InstalledModRow({
   const refresh = () => queryClient.invalidateQueries({ queryKey: modInstallerQueryKey('mods', server.uuid) });
   // Updates CurseForge only offers on its website go through the install dialog's manual download.
   const openUpdate = () => setOpenModal(mod.update && canDownload(mod.update) ? 'update' : 'manualUpdate');
+  const openDetails = () => {
+    if (mod.project && mod.source) {
+      navigate(
+        projectPath(server.uuidShort, mod.source, mod.source === 'modrinth' ? mod.project.slug : mod.project.id),
+      );
+    }
+  };
 
   const doToggle = (enabled: boolean) => {
     setToggling(true);
     setModEnabled(server.uuid, mod, enabled, fileNames)
       .then(() => {
+        markRestartNeeded(server.uuid);
         addToast(
           enabled
             ? tExt('pages.server.mods.toast.enabled', { mod: name })
@@ -160,6 +176,7 @@ export default function InstalledModRow({
     setFailure(null);
     try {
       await deleteMod(server.uuid, mod);
+      markRestartNeeded(server.uuid);
       addToast(tExt('pages.server.mods.toast.deleted', { mod: name }), 'success');
       closeModal();
     } catch (error) {
@@ -174,6 +191,7 @@ export default function InstalledModRow({
     setFailure(null);
     try {
       await installVersion(server.uuid, mod.update, { replacing: mod, existing: fileNames });
+      markRestartNeeded(server.uuid);
       addToast(tExt('pages.server.mods.toast.switched', { mod: name, version: mod.update.versionNumber }), 'success');
       closeModal();
     } catch (error) {
@@ -194,13 +212,7 @@ export default function InstalledModRow({
       type: 'action' as const,
       icon: faArrowUpRightFromSquare,
       label: tExt('pages.server.mods.button.viewDetails', {}),
-      onClick: () => {
-        if (mod.project && mod.source) {
-          navigate(
-            projectPath(server.uuidShort, mod.source, mod.source === 'modrinth' ? mod.project.slug : mod.project.id),
-          );
-        }
-      },
+      onClick: openDetails,
       color: 'gray' as const,
       hidden: !mod.project,
     },
@@ -321,6 +333,7 @@ export default function InstalledModRow({
     <Button
       size='compact-xs'
       variant='light'
+      color='green'
       leftSection={<FontAwesomeIcon icon={faArrowUp} />}
       onClick={(event) => {
         event.stopPropagation();
@@ -329,6 +342,18 @@ export default function InstalledModRow({
     >
       {tExt('pages.server.mods.button.update', { version: mod.update.versionNumber })}
     </Button>
+  );
+
+  const titleElement = mod.project ? (
+    <UnstyledButton onClick={openDetails} style={{ textAlign: 'left', maxWidth: '100%' }}>
+      <Text fw={600} truncate maw={layout === 'row' ? 320 : undefined} style={{ textDecoration: 'underline' }}>
+        {name}
+      </Text>
+    </UnstyledButton>
+  ) : (
+    <Text fw={600} truncate maw={layout === 'row' ? 320 : undefined}>
+      {name}
+    </Text>
   );
 
   const subtitle = mod.project ? (
@@ -353,7 +378,7 @@ export default function InstalledModRow({
           layout === 'card' ? (
             <Card
               p='sm'
-              style={{ opacity: mod.enabled ? 1 : 0.6 }}
+              style={{ opacity: mod.enabled ? 1 : 0.65 }}
               onContextMenu={(event) => {
                 event.preventDefault();
                 openMenu(event.clientX, event.clientY);
@@ -361,11 +386,9 @@ export default function InstalledModRow({
             >
               <Stack gap={6}>
                 <Group gap='sm' wrap='nowrap' align='flex-start'>
-                  <Avatar src={mod.project?.iconUrl ?? null} name={name} radius='md' size='md' />
+                  <ModIcon url={mod.project?.iconUrl} name={name} size={40} />
                   <div style={{ minWidth: 0, flex: 1 }}>
-                    <Text fw={600} truncate>
-                      {name}
-                    </Text>
+                    {titleElement}
                     <Text size='xs' c='dimmed' truncate>
                       {mod.fileName} · {bytesToString(mod.size)}
                     </Text>
@@ -389,7 +412,7 @@ export default function InstalledModRow({
             </Card>
           ) : (
             <TableRow
-              style={{ opacity: mod.enabled ? 1 : 0.6 }}
+              style={{ opacity: mod.enabled ? 1 : 0.65 }}
               onContextMenu={(event) => {
                 event.preventDefault();
                 openMenu(event.clientX, event.clientY);
@@ -397,11 +420,9 @@ export default function InstalledModRow({
             >
               <TableData>
                 <Group gap='sm' wrap='nowrap'>
-                  <Avatar src={mod.project?.iconUrl ?? null} name={name} radius='md' size='md' />
+                  <ModIcon url={mod.project?.iconUrl} name={name} size={40} />
                   <Stack gap={2} style={{ minWidth: 0 }}>
-                    <Text fw={600} truncate maw={320}>
-                      {name}
-                    </Text>
+                    {titleElement}
                     {subtitle}
                     {/* File and size live here so the switch and menu fit next to the table on laptops. */}
                     <Text size='xs' c='dimmed' truncate maw={320}>

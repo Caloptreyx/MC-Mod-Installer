@@ -21,6 +21,7 @@ import {
 } from '../lib/catalog.ts';
 import { type ModSource, modInstallerQueryKey } from '../lib/constants.ts';
 import { type IdentifiedMod, type InstalledMod, withIssues } from '../lib/issues.ts';
+import { canDownload } from '../lib/modActions.ts';
 import { platformMismatch } from '../lib/versions.ts';
 import { useCurseforgeStatus } from './useCurseforgeStatus.ts';
 import { useModEnvironment } from './useModEnvironment.ts';
@@ -59,7 +60,7 @@ async function identifyOnModrinth(hashes: string[]): Promise<ModrinthIdentificat
   return { versions, projects };
 }
 
-/** The newest release per installed Modrinth file (keyed by SHA-1), when newer than the installed version. */
+/** The newest downloadable release per installed Modrinth file (keyed by SHA-1), when newer and distinct. */
 async function modrinthUpdates(
   installed: Record<string, ModVersion>,
   loaders: string[],
@@ -71,18 +72,29 @@ async function modrinthUpdates(
 
   for (const [hash, raw] of Object.entries(latest)) {
     const current = installed[hash];
+    if (!current) continue;
     let candidate: ModVersion | undefined = fromModrinthVersion(raw);
-    if (candidate.channel !== 'release') {
-      // The newest file is a pre-release; look for the newest release instead.
+    if (candidate.channel !== 'release' || !canDownload(candidate)) {
+      // The newest file is a pre-release or not downloadable; look for the newest downloadable release instead.
       if (lookups++ >= MAX_RELEASE_LOOKUPS) continue;
-      const versions = sortNewestFirst(
-        (await getProjectVersions(current.projectId, { loaders, gameVersions: [minecraftVersion] })).map(
-          fromModrinthVersion,
-        ),
-      );
-      candidate = versions.find((version) => version.channel === 'release');
+      try {
+        const versions = sortNewestFirst(
+          (await getProjectVersions(current.projectId, { loaders, gameVersions: [minecraftVersion] })).map(
+            fromModrinthVersion,
+          ),
+        );
+        candidate = versions.find((version) => version.channel === 'release' && canDownload(version));
+      } catch {
+        candidate = undefined;
+      }
     }
-    if (candidate && candidate.id !== current.id && Date.parse(candidate.published) > Date.parse(current.published)) {
+    if (
+      candidate &&
+      canDownload(candidate) &&
+      candidate.id !== current.id &&
+      candidate.file?.sha1?.toLowerCase() !== hash.toLowerCase() &&
+      Date.parse(candidate.published) > Date.parse(current.published)
+    ) {
       updates[hash] = candidate;
     }
   }
@@ -118,7 +130,7 @@ export function useInstalledMods() {
     staleTime: 10 * 60 * 1000,
   });
 
-  // CurseForge only for files Modrinth doesn't know.
+  // CurseForge only for files Modrinth doesn't know (still runs if Modrinth fails).
   const fingerprints = useMemo(() => {
     if (!files.data || (hashes.length > 0 && !modrinth.data && !modrinth.error)) return [];
     return [
@@ -133,7 +145,7 @@ export function useInstalledMods() {
   const curseforgeMatches = useQuery({
     queryKey: modInstallerQueryKey('identify-curseforge', serverUuid, fingerprints, serverLoaders, minecraftVersion),
     queryFn: () => identifyByFingerprints(serverUuid, fingerprints, serverLoaders, minecraftVersion),
-    enabled: curseforge && fingerprints.length > 0 && !environmentLoading,
+    enabled: curseforge.enabled && fingerprints.length > 0 && !environmentLoading,
     staleTime: 10 * 60 * 1000,
   });
 
@@ -167,12 +179,16 @@ export function useInstalledMods() {
     queryFn: async () => {
       const found: Record<string, ModVersion> = {};
       for (const hash of mismatched) {
-        const versions = (await getVersionsOfFile(hash)).map(fromModrinthVersion);
-        const fits = versions.find((version) => {
-          const mismatch = platformMismatch(version, serverLoaders, minecraftVersion);
-          return !mismatch.loader && !mismatch.gameVersion;
-        });
-        if (fits) found[hash] = fits;
+        try {
+          const versions = (await getVersionsOfFile(hash)).map(fromModrinthVersion);
+          const fits = versions.find((version) => {
+            const mismatch = platformMismatch(version, serverLoaders, minecraftVersion);
+            return !mismatch.loader && !mismatch.gameVersion;
+          });
+          if (fits) found[hash] = fits;
+        } catch {
+          // Ignore individual lookup failures so the remaining hashes still resolve.
+        }
       }
       return found;
     },
@@ -197,12 +213,19 @@ export function useInstalledMods() {
       }
       const match = file.fingerprint !== null ? curseforgeMatches.data?.matches.get(file.fingerprint) : undefined;
       if (match) {
+        const update =
+          match.update &&
+          match.update.id !== match.file.id &&
+          (match.update.file?.fingerprint === null || match.update.file?.fingerprint !== file.fingerprint) &&
+          (!file.sha1 || match.update.file?.sha1?.toLowerCase() !== file.sha1.toLowerCase())
+            ? match.update
+            : null;
         return {
           ...file,
           source: 'curseforge' as ModSource,
           project: match.project,
           version: match.file,
-          update: match.update,
+          update,
         };
       }
       return { ...file, source: null, project: null, version: null, update: null };
@@ -223,19 +246,34 @@ export function useInstalledMods() {
       dependencies,
       pack: files.data.pack,
     });
-  }, [files.data, modrinth.data, fitting.data, curseforgeMatches.data, updates.data, serverLoaders, minecraftVersion]);
+  }, [
+    files.data,
+    modrinth.data,
+    fitting.data,
+    fitting.isLoading,
+    curseforgeMatches.data,
+    updates.data,
+    serverLoaders,
+    minecraftVersion,
+  ]);
 
-  const byProject = useMemo(
-    () =>
-      new Map(
-        (mods ?? []).flatMap((mod) =>
-          mod.project && mod.source ? [[`${mod.source}:${mod.project.id}`, mod] as const] : [],
-        ),
-      ),
-    [mods],
-  );
+  const byProject = useMemo(() => {
+    const map = new Map<string, InstalledMod>();
+    for (const mod of mods ?? []) {
+      if (!mod.project || !mod.source) continue;
+      const key = `${mod.source}:${mod.project.id}`;
+      const existing = map.get(key);
+      if (!existing || (!existing.enabled && mod.enabled)) {
+        map.set(key, mod);
+      }
+    }
+    return map;
+  }, [mods]);
 
-  const identifyError = modrinth.error ?? curseforgeMatches.error;
+  const identifyErrors = [
+    modrinth.error ? `Modrinth: ${httpErrorToHuman(modrinth.error)}` : null,
+    curseforgeMatches.error ? `CurseForge: ${httpErrorToHuman(curseforgeMatches.error)}` : null,
+  ].filter((value): value is string => value !== null);
 
   return {
     mods,
@@ -248,8 +286,18 @@ export function useInstalledMods() {
     identifying: (modrinth.isLoading && hashes.length > 0) || curseforgeMatches.isLoading,
     checkingUpdates: updates.isLoading,
     error: files.error ? httpErrorToHuman(files.error) : null,
-    identifyError: identifyError ? httpErrorToHuman(identifyError) : null,
-    refreshing: files.isFetching,
-    refresh: () => queryClient.invalidateQueries({ queryKey: filesQueryKey }),
+    identifyError: identifyErrors.length > 0 ? identifyErrors.join(' · ') : null,
+    updateError: updates.error ? httpErrorToHuman(updates.error) : null,
+    refreshing: files.isFetching || modrinth.isFetching || curseforgeMatches.isFetching || updates.isFetching,
+    refresh: async () => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: filesQueryKey }),
+        queryClient.invalidateQueries({ queryKey: modInstallerQueryKey('environment', serverUuid) }),
+        queryClient.invalidateQueries({ queryKey: modInstallerQueryKey('identify') }),
+        queryClient.invalidateQueries({ queryKey: modInstallerQueryKey('identify-curseforge', serverUuid) }),
+        queryClient.invalidateQueries({ queryKey: modInstallerQueryKey('updates') }),
+        queryClient.invalidateQueries({ queryKey: modInstallerQueryKey('fitting-versions') }),
+      ]);
+    },
   };
 }

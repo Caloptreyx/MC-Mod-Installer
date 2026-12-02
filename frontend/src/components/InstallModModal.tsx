@@ -9,10 +9,9 @@ import {
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
 import { FileButton, ScrollArea } from '@mantine/core';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { httpErrorToHuman } from '@/api/axios.ts';
 import Button from '@/elements/buttons/Button.tsx';
-import Avatar from '@/elements/data-display/Avatar.tsx';
 import Alert from '@/elements/feedback/Alert.tsx';
 import Spinner from '@/elements/feedback/Spinner.tsx';
 import Checkbox from '@/elements/input/Checkbox.tsx';
@@ -22,6 +21,7 @@ import Group from '@/elements/layout/Group.tsx';
 import Paper from '@/elements/layout/Paper.tsx';
 import Stack from '@/elements/layout/Stack.tsx';
 import { Modal, ModalFooter } from '@/elements/modals/Modal.tsx';
+import ConditionalTooltip from '@/elements/overlays/ConditionalTooltip.tsx';
 import FormattedTimestamp from '@/elements/time/FormattedTimestamp.tsx';
 import Code from '@/elements/typography/Code.tsx';
 import Text from '@/elements/typography/Text.tsx';
@@ -36,12 +36,15 @@ import { useGameVersions } from '../hooks/useGameVersions.ts';
 import { type InstalledMod, useInstalledMods } from '../hooks/useInstalledMods.ts';
 import { useModEnvironment } from '../hooks/useModEnvironment.ts';
 import { useProjectVersions } from '../hooks/useProjectVersions.ts';
+import { markRestartNeeded } from '../hooks/useRestartReminder.ts';
 import { fromModrinthVersion, type ModVersion } from '../lib/catalog.ts';
 import { curseforgeFileUrl, isModLoader, loaderLabel, type ModSource, modInstallerQueryKey } from '../lib/constants.ts';
-import { canDownload, installUploadedJar, installVersion } from '../lib/modActions.ts';
+import { sameModName } from '../lib/issues.ts';
+import { canDownload, installUploadedJar, installVersion, targetName } from '../lib/modActions.ts';
 import { installableLoaders, matchesFilter, platformMismatch, preferredVersion } from '../lib/versions.ts';
 import { useExtTranslations } from '../translations.ts';
 import ChannelBadge from './ChannelBadge.tsx';
+import ModIcon from './ModIcon.tsx';
 
 export interface InstallModProject {
   source: ModSource;
@@ -63,15 +66,19 @@ interface Props {
 
 export default function InstallModModal({ opened, onClose, project, installed, initialVersionId = null }: Props) {
   const { t: tExt } = useExtTranslations();
+  const [submitting, setSubmitting] = useState(false);
 
   return (
     <Modal
       opened={opened}
-      onClose={onClose}
+      onClose={submitting ? () => {} : onClose}
+      closeOnClickOutside={!submitting}
+      closeOnEscape={!submitting}
+      withCloseButton={!submitting}
       size='lg'
       title={
         <Group gap='sm' wrap='nowrap'>
-          <Avatar src={project.iconUrl} name={project.title} radius='md' size='md' />
+          <ModIcon url={project.iconUrl} name={project.title} size={36} />
           <Text fw={600}>
             {installed
               ? tExt('pages.server.mods.installModal.switchTitle', { mod: project.title })
@@ -81,13 +88,17 @@ export default function InstallModModal({ opened, onClose, project, installed, i
       }
     >
       {opened && (
-        <InstallModForm project={project} installed={installed} initialVersionId={initialVersionId} onClose={onClose} />
+        <InstallModForm
+          project={project}
+          installed={installed}
+          initialVersionId={initialVersionId}
+          onSubmittingChange={setSubmitting}
+          onClose={onClose}
+        />
       )}
     </Modal>
   );
 }
-
-const nameKey = (text: string) => text.toLowerCase().replace(/[^a-z0-9]/g, '');
 
 function DependencyList({
   entries,
@@ -155,6 +166,7 @@ function ManualDownload({
   version,
   busy,
   disabled,
+  canUpload,
   onInstallFromModrinth,
   onUpload,
 }: {
@@ -162,10 +174,12 @@ function ManualDownload({
   version: ModVersion;
   busy: boolean;
   disabled: boolean;
+  canUpload: boolean;
   onInstallFromModrinth: (version: ModVersion) => void;
   onUpload: (file: File) => void;
 }) {
   const { t: tExt } = useExtTranslations();
+  const resetRef = useRef<() => void>(null);
   const sha1 = version.file?.sha1 ?? null;
   const copy = useQuery({
     queryKey: modInstallerQueryKey('modrinth-copy', sha1),
@@ -207,23 +221,32 @@ function ManualDownload({
             >
               {tExt('pages.server.mods.installModal.manual.open', {})}
             </Button>
-            <FileButton
-              onChange={(file) => file && onUpload(file)}
-              accept='.jar,application/java-archive'
-              disabled={disabled}
+            <ConditionalTooltip
+              enabled={!canUpload}
+              label={tExt('pages.server.mods.installModal.manual.noUpdatePermission', {})}
             >
-              {(props) => (
-                <Button
-                  {...props}
-                  size='xs'
-                  loading={busy}
-                  disabled={disabled}
-                  leftSection={<FontAwesomeIcon icon={faUpload} />}
-                >
-                  {tExt('pages.server.mods.installModal.manual.upload', {})}
-                </Button>
-              )}
-            </FileButton>
+              <FileButton
+                resetRef={resetRef}
+                onChange={(file) => {
+                  resetRef.current?.();
+                  if (file) onUpload(file);
+                }}
+                accept='.jar,application/java-archive'
+                disabled={disabled || !canUpload}
+              >
+                {(props) => (
+                  <Button
+                    {...props}
+                    size='xs'
+                    loading={busy}
+                    disabled={disabled || !canUpload}
+                    leftSection={<FontAwesomeIcon icon={faUpload} />}
+                  >
+                    {tExt('pages.server.mods.installModal.manual.upload', {})}
+                  </Button>
+                )}
+              </FileButton>
+            </ConditionalTooltip>
           </Group>
         )}
       </Stack>
@@ -235,13 +258,19 @@ function InstallModForm({
   project,
   installed,
   initialVersionId,
+  onSubmittingChange,
   onClose,
-}: Omit<Props, 'opened' | 'initialVersionId'> & { initialVersionId: string | null }) {
+}: Omit<Props, 'opened' | 'initialVersionId'> & {
+  initialVersionId: string | null;
+  onSubmittingChange: (submitting: boolean) => void;
+}) {
   const { t } = useTranslations();
   const { t: tExt } = useExtTranslations();
   const { addToast } = useToast();
   const queryClient = useQueryClient();
   const serverUuid = useServerStore((state) => state.server.uuid);
+  const canCreate = useServerCan('files.create');
+  const canUpdate = useServerCan('files.update');
   const canDelete = useServerCan('files.delete');
 
   const { environment, loading: environmentLoading, serverLoaders, minecraftVersion } = useModEnvironment();
@@ -251,10 +280,11 @@ function InstallModForm({
     error: versionsError,
   } = useProjectVersions(project.source, project.id);
   const { releases, compare } = useGameVersions();
-  const { mods, pack, installedProject, fileNames } = useInstalledMods();
+  const { mods, pack, fileNames } = useInstalledMods();
 
   const initial = versions?.find((version) => version.id === initialVersionId);
   const [showPreReleases, setShowPreReleases] = useState(false);
+  const [initialized, setInitialized] = useState(false);
   const [loader, setLoader] = useState<string | null>(null);
   const [gameVersion, setGameVersion] = useState<string | null>(null);
   const [versionId, setVersionId] = useState<string | null>(null);
@@ -266,30 +296,35 @@ function InstallModForm({
   // Stays in the dialog: a failed step may name a file the user has to deal with.
   const [failure, setFailure] = useState<string | null>(null);
 
-  const visible = useMemo(
-    () => (versions ?? []).filter((version) => showPreReleases || version.channel === 'release' || version === initial),
-    [versions, showPreReleases, initial],
-  );
+  useEffect(() => {
+    onSubmittingChange(submitting);
+    return () => onSubmittingChange(false);
+  }, [submitting, onSubmittingChange]);
+
+  const filterVisible = (all: ModVersion[] | undefined, includePre: boolean) =>
+    (all ?? []).filter((version) => includePre || version.channel === 'release' || version === initial);
+
+  const visible = useMemo(() => filterVisible(versions, showPreReleases), [versions, showPreReleases, initial]);
   const loaders = useMemo(() => installableLoaders(visible), [visible]);
 
-  const gameVersionsFor = (forLoader: string | null) =>
+  const gameVersionsFor = (pool: ModVersion[], forLoader: string | null) =>
     [
       ...new Set(
-        visible
+        pool
           .filter((version) => matchesFilter(version, { loaders: forLoader ? [forLoader] : null, gameVersion: null }))
           .flatMap((version) => version.gameVersions),
       ),
     ].sort(compare);
 
   /** Detected version when available, else the newest release the preferred mod version supports. */
-  const defaultGameVersion = (forLoader: string | null, source: ModVersion | undefined) => {
-    const candidates = source ? [...source.gameVersions].sort(compare) : gameVersionsFor(forLoader);
+  const defaultGameVersion = (pool: ModVersion[], forLoader: string | null, source: ModVersion | undefined) => {
+    const candidates = source ? [...source.gameVersions].sort(compare) : gameVersionsFor(pool, forLoader);
     if (minecraftVersion && candidates.includes(minecraftVersion)) return minecraftVersion;
 
     const preferred =
       source ??
       preferredVersion(
-        visible.filter((version) =>
+        pool.filter((version) =>
           matchesFilter(version, { loaders: forLoader ? [forLoader] : null, gameVersion: null }),
         ),
         true,
@@ -299,48 +334,86 @@ function InstallModForm({
     return preferredCandidates.find((candidate) => releases.includes(candidate)) ?? preferredCandidates[0] ?? null;
   };
 
-  const versionsFor = (forLoader: string | null, forGameVersion: string | null) =>
-    visible.filter((version) =>
+  const versionsFor = (pool: ModVersion[], forLoader: string | null, forGameVersion: string | null) =>
+    pool.filter((version) =>
       matchesFilter(version, { loaders: forLoader ? [forLoader] : null, gameVersion: forGameVersion }),
     );
 
   // Preselect once the project's versions and the server environment are known.
   useEffect(() => {
-    if (!versions || environmentLoading || loader !== null) return;
+    if (!versions || environmentLoading || initialized) return;
 
-    if (initial && initial.channel !== 'release') setShowPreReleases(true);
-    const candidates = initial ? initial.loaders : loaders;
+    const hasReleases = versions.some((version) => version.channel === 'release');
+    // Auto-enable pre-releases for beta/alpha-only mods or when preselecting a pre-release version.
+    const includePre = !hasReleases || (!!initial && initial.channel !== 'release');
+    if (includePre) setShowPreReleases(true);
+
+    const pool = filterVisible(versions, includePre);
+    const candidates = initial ? initial.loaders : installableLoaders(pool);
     const initialLoader =
       serverLoaders.find((serverLoader) => candidates.includes(serverLoader)) ??
       candidates.find(isModLoader) ??
       candidates[0] ??
       null;
-    const initialGameVersion = defaultGameVersion(initialLoader, initial);
+    const initialGameVersion = defaultGameVersion(pool, initialLoader, initial);
 
     setLoader(initialLoader);
     setGameVersion(initialGameVersion);
-    setVersionId(initial?.id ?? preferredVersion(versionsFor(initialLoader, initialGameVersion), true)?.id ?? null);
-  }, [versions, environmentLoading]);
+    setVersionId(
+      initial?.id ?? preferredVersion(versionsFor(pool, initialLoader, initialGameVersion), true)?.id ?? null,
+    );
+    setInitialized(true);
+  }, [versions, environmentLoading, initialized]);
 
   const onLoaderChange = (value: string | null) => {
     const nextGameVersion =
-      gameVersion && gameVersionsFor(value).includes(gameVersion) ? gameVersion : defaultGameVersion(value, undefined);
+      gameVersion && gameVersionsFor(visible, value).includes(gameVersion)
+        ? gameVersion
+        : defaultGameVersion(visible, value, undefined);
 
     setLoader(value);
     setGameVersion(nextGameVersion);
-    setVersionId(preferredVersion(versionsFor(value, nextGameVersion), true)?.id ?? null);
+    setVersionId(preferredVersion(versionsFor(visible, value, nextGameVersion), true)?.id ?? null);
   };
 
   const onGameVersionChange = (value: string | null) => {
     setGameVersion(value);
-    setVersionId(preferredVersion(versionsFor(loader, value), true)?.id ?? null);
+    setVersionId(preferredVersion(versionsFor(visible, loader, value), true)?.id ?? null);
   };
 
-  const matchingVersions = versionsFor(loader, gameVersion);
+  const onPreReleasesChange = (checked: boolean) => {
+    setShowPreReleases(checked);
+    const nextVisible = filterVisible(versions, checked);
+    const nextLoaders = installableLoaders(nextVisible);
+    const nextLoader =
+      loader && nextLoaders.includes(loader)
+        ? loader
+        : (serverLoaders.find((serverLoader) => nextLoaders.includes(serverLoader)) ??
+          nextLoaders.find(isModLoader) ??
+          nextLoaders[0] ??
+          null);
+    const nextGameVersions = gameVersionsFor(nextVisible, nextLoader);
+    const nextGameVersion =
+      gameVersion && nextGameVersions.includes(gameVersion)
+        ? gameVersion
+        : defaultGameVersion(nextVisible, nextLoader, undefined);
+    const nextMatches = versionsFor(nextVisible, nextLoader, nextGameVersion);
+    const nextVersionId =
+      versionId && nextMatches.some((v) => v.id === versionId)
+        ? versionId
+        : (preferredVersion(nextMatches, true)?.id ?? null);
+
+    setLoader(nextLoader);
+    setGameVersion(nextGameVersion);
+    setVersionId(nextVersionId);
+  };
+
+  const matchingVersions = versionsFor(visible, loader, gameVersion);
   const selected = matchingVersions.find((version) => version.id === versionId);
   const file = selected?.file ?? null;
   const alreadyInstalled = !!selected && installed?.version?.id === selected.id;
   const replacing = !!installed && !alreadyInstalled;
+  const sameNameReplace = !!replacing && !!file && targetName(file, installed) === installed.fileName;
   const mismatch = selected ? platformMismatch(selected, serverLoaders, minecraftVersion) : null;
   const wrongPlatform = !!mismatch && (mismatch.loader || mismatch.gameVersion);
   const detectionIncomplete = !!environment && (serverLoaders.length === 0 || !minecraftVersion);
@@ -351,13 +424,14 @@ function InstallModForm({
     serverLoaders.length > 0 ? serverLoaders : loader ? [loader] : [],
     minecraftVersion ?? gameVersion,
   );
+  // Only enabled mods satisfy a dependency; disabled jars are not loaded by the server.
   const isInstalled = (entry: DependencyEntry) =>
-    !!installedProject(entry.project.source, entry.project.id) ||
     (mods ?? []).some(
       (mod) =>
+        mod.enabled &&
         !!mod.project &&
-        (nameKey(mod.project.slug) === nameKey(entry.project.slug) ||
-          nameKey(mod.project.title) === nameKey(entry.project.title)),
+        ((mod.source === entry.project.source && mod.project.id === entry.project.id) ||
+          sameModName(mod.project, entry.project)),
     );
 
   // Required dependencies that can be installed start checked.
@@ -372,6 +446,7 @@ function InstallModForm({
   }, [dependencies.data]);
 
   const finish = (version: ModVersion) => {
+    markRestartNeeded(serverUuid);
     addToast(
       installed
         ? tExt('pages.server.mods.toast.switched', { mod: project.title, version: version.versionNumber })
@@ -382,13 +457,15 @@ function InstallModForm({
     onClose();
   };
 
-  const run = async (install: () => Promise<void>, version: ModVersion) => {
+  const run = async (install: (existing: ReadonlySet<string>) => Promise<void>, version: ModVersion) => {
     setSubmitting(true);
     setFailure(null);
     const installedNames = new Set(fileNames);
     try {
-      await install();
-      if (file) installedNames.add(file.filename);
+      setStatus(tExt('pages.server.mods.installModal.installingMain', { mod: project.title }));
+      await install(installedNames);
+      if (installed) installedNames.delete(installed.fileName);
+      if (version.file) installedNames.add(targetName(version.file, installed));
 
       const extra = (dependencies.data ?? []).filter(
         (entry) =>
@@ -397,8 +474,15 @@ function InstallModForm({
           selectedDependencies.has(entry.project.id) &&
           !isInstalled(entry),
       );
-      for (const entry of extra) {
-        setStatus(tExt('pages.server.mods.installModal.dependencies.installing', { mod: entry.project.title }));
+      for (let i = 0; i < extra.length; i++) {
+        const entry = extra[i];
+        setStatus(
+          tExt('pages.server.mods.installModal.dependencies.installingStep', {
+            mod: entry.project.title,
+            current: i + 1,
+            total: extra.length,
+          }),
+        );
         await installVersion(serverUuid, entry.version!, {
           replacing: null,
           existing: installedNames,
@@ -417,15 +501,15 @@ function InstallModForm({
     }
   };
 
-  const options = () => ({ replacing: installed, existing: fileNames });
   const doInstall = () => {
     if (!selected) return;
-    run(() => installVersion(serverUuid, selected, options()), selected);
+    run((existing) => installVersion(serverUuid, selected, { replacing: installed, existing }), selected);
   };
-  const doInstallCopy = (copy: ModVersion) => run(() => installVersion(serverUuid, copy, options()), copy);
+  const doInstallCopy = (copy: ModVersion) =>
+    run((existing) => installVersion(serverUuid, copy, { replacing: installed, existing }), copy);
   const doUpload = (jar: File) => {
     if (!selected) return;
-    run(() => installUploadedJar(serverUuid, jar, selected, options()), selected);
+    run((existing) => installUploadedJar(serverUuid, jar, selected, { replacing: installed, existing }), selected);
   };
 
   if (versionsError) {
@@ -436,11 +520,12 @@ function InstallModForm({
     return <Spinner.Centered />;
   }
 
+  const missingPermission = !canCreate || (replacing && !canDelete) || (sameNameReplace && !canUpdate);
   const blocked =
     (wrongPlatform && !overridePlatform) ||
     (needsPackConfirmation && !packConfirmed) ||
     alreadyInstalled ||
-    (replacing && !canDelete);
+    missingPermission;
 
   return (
     <Stack gap='md'>
@@ -453,6 +538,7 @@ function InstallModForm({
               data={loaders.map((value) => ({ value, label: loaderLabel(value) }))}
               value={loader}
               onChange={onLoaderChange}
+              disabled={submitting}
               description={
                 environment?.software
                   ? tExt('pages.server.mods.installModal.detectedHint', {
@@ -463,10 +549,11 @@ function InstallModForm({
             />
             <Select
               label={tExt('pages.server.mods.installModal.gameVersion', {})}
-              data={gameVersionsFor(loader)}
+              data={gameVersionsFor(visible, loader)}
               value={gameVersion}
               onChange={onGameVersionChange}
               searchable
+              disabled={submitting}
               description={
                 minecraftVersion
                   ? tExt('pages.server.mods.installModal.detectedHint', { value: minecraftVersion })
@@ -488,12 +575,13 @@ function InstallModForm({
             value={selected?.id ?? null}
             onChange={setVersionId}
             searchable
-            disabled={matchingVersions.length === 0}
+            disabled={submitting || matchingVersions.length === 0}
           />
           <Switch
             label={tExt('pages.server.mods.installModal.showPreReleases', {})}
             checked={showPreReleases}
-            onChange={(event) => setShowPreReleases(event.currentTarget.checked)}
+            disabled={submitting}
+            onChange={(event) => onPreReleasesChange(event.currentTarget.checked)}
           />
 
           {matchingVersions.length === 0 && (
@@ -564,6 +652,7 @@ function InstallModForm({
             <Checkbox
               label={tExt('pages.server.mods.installModal.overridePlatform', {})}
               checked={overridePlatform}
+              disabled={submitting}
               onChange={(event) => setOverridePlatform(event.currentTarget.checked)}
             />
           )}
@@ -600,6 +689,7 @@ function InstallModForm({
                   tExt('pages.server.mods.pack.unnamed', {}),
               })}
               checked={packConfirmed}
+              disabled={submitting}
               onChange={(event) => setPackConfirmed(event.currentTarget.checked)}
             />
           )}
@@ -610,6 +700,7 @@ function InstallModForm({
               version={selected}
               busy={submitting}
               disabled={blocked}
+              canUpload={canCreate && canUpdate && (!replacing || canDelete)}
               onInstallFromModrinth={doInstallCopy}
               onUpload={doUpload}
             />
@@ -621,9 +712,12 @@ function InstallModForm({
             </Alert>
           )}
           {status && (
-            <Text size='sm' c='dimmed'>
-              {status}
-            </Text>
+            <Group gap='xs'>
+              <Spinner size={14} />
+              <Text size='sm' c='dimmed'>
+                {status}
+              </Text>
+            </Group>
           )}
         </Stack>
       </ScrollArea.Autosize>
@@ -639,7 +733,7 @@ function InstallModForm({
             ? tExt('pages.server.mods.installModal.submitSwitch', {})
             : tExt('pages.server.mods.installModal.submit', {})}
         </Button>
-        <Button variant='default' onClick={onClose}>
+        <Button variant='default' disabled={submitting} onClick={onClose}>
           {t('common.button.cancel', {})}
         </Button>
       </ModalFooter>

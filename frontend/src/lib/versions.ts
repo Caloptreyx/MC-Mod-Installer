@@ -65,3 +65,15 @@ export function platformMismatch(
 
 export const formatCount = (value: number): string =>
   new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 1 }).format(value);
+
+const MINECRAFT_VERSION_RE =
+  /^(?:(?:1|2[5-9]|[3-9][0-9])\.[0-9]+(?:\.[0-9]+)?(?:-(?:pre|rc|snapshot)-?[0-9]+)?|[0-9]{2}w[0-9]{2}[a-z])$/;
+
+/** Mirrors `detect::is_valid_version`: release, year-based, pre/rc/snapshot, or weekly snapshot. */
+export const isValidMinecraftVersion = (value: string): boolean => MINECRAFT_VERSION_RE.test(value.trim());
+
+/** Mirrors `detect::safe_version`: 1-64 chars of `[A-Za-z0-9.+_-]` with at least one digit. */
+export function isValidLoaderVersion(value: string): boolean {
+  const trimmed = value.trim().replace(/^#+/, '');
+  return trimmed.length > 0 && trimmed.length <= 64 && /[0-9]/.test(trimmed) && /^[A-Za-z0-9._+-]+$/.test(trimmed);
+}

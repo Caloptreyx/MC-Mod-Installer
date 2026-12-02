@@ -1,4 +1,5 @@
 import axios from 'axios';
+import { isModLoader } from '../lib/constants.ts';
 
 const modrinth = axios.create({
   baseURL: 'https://api.modrinth.com/v2',
@@ -97,11 +98,18 @@ export interface ModrinthGameVersion {
   date: string;
 }
 
+export interface ModrinthCategoryTag {
+  name: string;
+  project_type: string;
+  header: string;
+}
+
 export interface SearchModsOptions {
   query: string;
   /** Mods for any of these loaders. */
   loaders: string[];
   gameVersion: string | null;
+  category: string | null;
   serverSideOnly: boolean;
   index: ModrinthSearchIndex;
   offset: number;
@@ -112,6 +120,7 @@ export async function searchMods(options: SearchModsOptions): Promise<ModrinthSe
   const facets: string[][] = [['project_type:mod']];
   if (options.loaders.length > 0) facets.push(options.loaders.map((loader) => `categories:${loader}`));
   if (options.gameVersion) facets.push([`versions:${options.gameVersion}`]);
+  if (options.category) facets.push([`categories:${options.category}`]);
   if (options.serverSideOnly) facets.push(['server_side:required', 'server_side:optional']);
 
   const { data } = await modrinth.get<ModrinthSearchResult>('/search', {
@@ -208,4 +217,24 @@ export async function getLatestVersionsByHashes(
 export async function getGameVersions(): Promise<ModrinthGameVersion[]> {
   const { data } = await modrinth.get<ModrinthGameVersion[]>('/tag/game_version');
   return data;
+}
+
+const formatCategoryName = (slug: string): string =>
+  slug
+    .split('-')
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(' ');
+
+export async function getCategories(): Promise<{ id: string; name: string }[]> {
+  const { data } = await modrinth.get<ModrinthCategoryTag[]>('/tag/category');
+  const seen = new Set<string>();
+  return data
+    .filter((tag) => tag.project_type === 'mod' && tag.header === 'categories' && !isModLoader(tag.name))
+    .filter((tag) => {
+      if (seen.has(tag.name)) return false;
+      seen.add(tag.name);
+      return true;
+    })
+    .map((tag) => ({ id: tag.name, name: formatCategoryName(tag.name) }))
+    .sort((a, b) => a.name.localeCompare(b.name));
 }

@@ -6,15 +6,33 @@ import remarkGfm from 'remark-gfm';
 import Anchor from '@/elements/typography/Anchor.tsx';
 import { safeLink } from '../lib/files.ts';
 
-// Descriptions mix Markdown with HTML; keep the layout attributes authors commonly use.
+// Descriptions mix Markdown with HTML; keep the layout attributes authors commonly use while
+// restricting link and image protocols to http(s).
 const sanitizeSchema = {
   ...defaultSchema,
   tagNames: [...(defaultSchema.tagNames ?? []), 'center'],
+  protocols: {
+    ...defaultSchema.protocols,
+    href: ['http', 'https'],
+    src: ['http', 'https'],
+  },
   attributes: {
     ...defaultSchema.attributes,
     '*': [...(defaultSchema.attributes?.['*'] ?? []), 'align', 'width', 'height'],
   },
 };
+
+/**
+ * Strips leading indentation from HTML outside `<pre>...</pre>` blocks so pretty-printed HTML
+ * isn't misinterpreted as Markdown indented code blocks while `<pre><code>` indentation stays intact.
+ */
+export function stripHtmlIndentOutsidePre(html: string): string {
+  const preBlock = /(<pre\b[^>]*>[\s\S]*?<\/pre>)/gi;
+  return html
+    .split(preBlock)
+    .map((segment, index) => (index % 2 === 1 ? segment : segment.replace(/^[ \t]+/gm, '')))
+    .join('');
+}
 
 /**
  * Renders a project description, sanitized: Modrinth Markdown (with embedded HTML) or CurseForge HTML.
@@ -27,8 +45,7 @@ export default function ModMarkdown({
   content: string;
   format?: 'markdown' | 'html';
 }) {
-  // Indentation in HTML would otherwise turn nested tags into Markdown code blocks.
-  const source = format === 'html' ? content.replace(/^[ \t]+/gm, '') : content;
+  const source = format === 'html' ? stripHtmlIndentOutsidePre(content) : content;
 
   return (
     <Typography>

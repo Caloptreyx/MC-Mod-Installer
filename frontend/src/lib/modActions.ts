@@ -8,7 +8,7 @@ import type { ModVersion, ModVersionFile } from './catalog.ts';
 import verifyModFile, { type VerifyAlgorithm } from '../api/server/verifyModFile.ts';
 import { getExtTranslations } from '../translations.ts';
 import { DISABLED_SUFFIX, MODS_ROOT, OVERRIDE_FILE, type Software } from './constants.ts';
-import { isAllowedDownload, isSafeJarName, temporaryUploadName } from './files.ts';
+import { isAllowedDownload, isSafeJarName, temporaryUploadName, toggledModFileName } from './files.ts';
 
 /** An installed file as the actions need it. */
 export interface ModFileRef {
@@ -17,7 +17,14 @@ export interface ModFileRef {
 }
 
 /** A failure with a message meant for the user. */
-export class ModActionError extends Error {}
+export class ModActionError extends Error {
+  public readonly rateLimited: boolean;
+
+  constructor(message: string, rateLimited = false) {
+    super(message);
+    this.rateLimited = rateLimited;
+  }
+}
 
 /** Called while waiting out the panel's download limit, with the seconds to wait. */
 export type WaitCallback = (seconds: number) => void;
@@ -60,7 +67,7 @@ async function pull(serverUuid: string, url: string, name: string, onWait?: Wait
       const wait = retryAfterSeconds(error);
       if (wait === null) throw error;
       if (!onWait || attempt >= 3 || wait > 120) {
-        throw new ModActionError(t()('pages.server.mods.errors.pullLimited', { seconds: wait }));
+        throw new ModActionError(t()('pages.server.mods.errors.pullLimited', { seconds: wait }), true);
       }
       onWait(wait);
       const { promise, resolve } = Promise.withResolvers<void>();
@@ -102,16 +109,16 @@ function expectedHash(file: ModVersionFile): [VerifyAlgorithm, string] | null {
   return null;
 }
 
-async function verify(serverUuid: string, name: string, file: ModVersionFile): Promise<void> {
-  const expected = expectedHash(file);
-  if (!expected) return;
-  if (!(await verifyModFile(serverUuid, name, expected[0], expected[1]))) {
-    throw new ModActionError(t()('pages.server.mods.errors.hashMismatch', { file: name }));
+async function tryRemove(serverUuid: string, file: string): Promise<boolean> {
+  try {
+    return (await remove(serverUuid, MODS_ROOT, [file])) === 1;
+  } catch {
+    return false;
   }
 }
 
 /** The name the new file gets: the old file's enabled state carries over. */
-const targetName = (file: ModVersionFile, replacing: ModFileRef | null) =>
+export const targetName = (file: ModVersionFile, replacing: ModFileRef | null) =>
   replacing && !replacing.enabled ? `${file.filename}${DISABLED_SUFFIX}` : file.filename;
 
 function checkFree(target: string, { replacing, existing }: InstallOptions) {
@@ -194,11 +201,27 @@ export async function installVersion(serverUuid: string, version: ModVersion, op
 
   await replaceSafely(serverUuid, targetName(file, options.replacing), options, async (name) => {
     await pull(serverUuid, url, name, options.onWait);
+    const expected = expectedHash(file);
+    if (!expected) return;
+
+    let matched = false;
     try {
-      await verify(serverUuid, name, file);
+      matched = await verifyModFile(serverUuid, name, expected[0], expected[1]);
     } catch (error) {
-      await quietly(() => remove(serverUuid, MODS_ROOT, [name]));
-      throw error;
+      const removed = await tryRemove(serverUuid, name);
+      if (removed) throw error;
+      throw new ModActionError(
+        t()('pages.server.mods.errors.verifyFailedKept', { file: name, error: httpErrorToHuman(error) }),
+      );
+    }
+
+    if (!matched) {
+      const removed = await tryRemove(serverUuid, name);
+      throw new ModActionError(
+        removed
+          ? t()('pages.server.mods.errors.hashMismatch', { file: name })
+          : t()('pages.server.mods.errors.hashMismatchKept', { file: name }),
+      );
     }
   });
 }
@@ -237,10 +260,21 @@ export async function installUploadedJar(
   let matches = false;
   try {
     matches = await verifyModFile(serverUuid, temporary, expected[0], expected[1]);
-  } finally {
-    if (!matches) await quietly(() => remove(serverUuid, MODS_ROOT, [temporary]));
+  } catch (error) {
+    const removed = await tryRemove(serverUuid, temporary);
+    if (removed) throw error;
+    throw new ModActionError(
+      t()('pages.server.mods.errors.verifyFailedKept', { file: temporary, error: httpErrorToHuman(error) }),
+    );
   }
-  if (!matches) throw new ModActionError(t()('pages.server.mods.errors.notTheFile', {}));
+  if (!matches) {
+    const removed = await tryRemove(serverUuid, temporary);
+    throw new ModActionError(
+      removed
+        ? t()('pages.server.mods.errors.notTheFile', {})
+        : t()('pages.server.mods.errors.notTheFileKept', { file: temporary }),
+    );
+  }
 
   try {
     await replaceSafely(serverUuid, targetName(file, options.replacing), options, (name) =>
@@ -259,7 +293,8 @@ export async function setModEnabled(
   enabled: boolean,
   existing: ReadonlySet<string>,
 ): Promise<void> {
-  const to = enabled ? mod.fileName.slice(0, -DISABLED_SUFFIX.length) : `${mod.fileName}${DISABLED_SUFFIX}`;
+  const to = toggledModFileName(mod.fileName, enabled);
+  if (!to) return;
   if (lower(existing).has(to.toLowerCase())) {
     throw new ModActionError(t()('pages.server.mods.errors.exists', { file: to }));
   }

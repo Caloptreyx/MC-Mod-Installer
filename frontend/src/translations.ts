@@ -21,6 +21,7 @@ const translations = defineTranslations({
           testKey: 'Test this key',
           testStoredKey: 'Test stored key',
           remove: 'Remove key',
+          noPermission: 'You do not have permission to view mod installer settings.',
           toast: {
             verified: 'CurseForge accepted the API key.',
             saved: 'CurseForge API key saved.',
@@ -89,6 +90,9 @@ const translations = defineTranslations({
               cleared: 'Manual override cleared.',
               disagrees:
                 'The manual override disagrees with files on the server. If the server software changed, clear or update the override.',
+              invalidMinecraftVersion: 'Enter a valid Minecraft version (e.g. 1.21.1 or 24w14a).',
+              invalidLoaderVersion:
+                'Enter a valid loader version (up to 64 chars of A-Z, 0-9, ., -, _, + with a digit).',
             },
             alert: {
               title: {
@@ -149,6 +153,10 @@ const translations = defineTranslations({
             notRenamed: 'The panel did not rename {file}. It may be hidden from you or already gone.',
             notDeleted: 'The panel did not delete {file}. It may be hidden from you or already gone.',
             hashMismatch: 'The downloaded file {file} does not match the published hash, so it was removed.',
+            hashMismatchKept:
+              'The downloaded file {file} does not match the published hash, and it could not be removed automatically. Delete it from the mods folder manually.',
+            verifyFailedKept:
+              'Could not verify {file} ({error}), and it could not be removed automatically. Delete it from the mods folder manually.',
             backupKept:
               'The new file failed and the previous version could not be restored. It is kept as {file}; rename it back to {original}.',
             oldKept:
@@ -159,6 +167,8 @@ const translations = defineTranslations({
             cannotVerify: 'CurseForge gives no hash for this file, so an upload cannot be checked.',
             notTheFile:
               "This isn't the file from CurseForge. Download the file shown on the CurseForge page and try again.",
+            notTheFileKept:
+              "This isn't the file from CurseForge, and the temporary upload {file} could not be removed automatically. Delete it from the mods folder manually.",
             uploadFailed: 'The .jar could not be uploaded: {error}',
           },
           issues: {
@@ -195,12 +205,22 @@ const translations = defineTranslations({
               'These mods have a newer release for this server. They are updated one at a time; the panel allows only a few downloads per minute, so this can take a while.',
             packMod: 'Belongs to the modpack',
             submit: 'Update {count} mods',
+            retry: 'Retry {count} remaining',
+            updated: 'Updated',
+            failed: 'Failed',
+            rateLimited: 'Hit the panel download limit. Wait a moment, then click Retry without closing this dialog.',
             progress: 'Updating {mod} ({done} of {total} done)…',
             done: '{done} of {total} mods updated. Restart the server to apply the changes.',
           },
           browse: {
             searchPlaceholder: 'Search mods on Modrinth...',
             searchPlaceholderCurseforge: 'Search mods on CurseForge...',
+            curseforgeDisabled:
+              'An administrator must configure a CurseForge API key in extension settings to browse CurseForge.',
+            matchServer: 'Match server',
+            matchServerHint: 'Filtering for {loader} · {version}',
+            clearFilters: 'Clear filters',
+            total: '{count} mods',
             loader: 'Mod loader',
             gameVersion: 'Minecraft version',
             category: 'Category',
@@ -212,12 +232,14 @@ const translations = defineTranslations({
               relevance: 'Relevance',
               downloads: 'Downloads',
               follows: 'Followers',
+              likes: 'Likes',
               newest: 'Newest',
               updated: 'Recently updated',
             },
             by: 'by {author}',
             downloads: '{count} downloads',
             followers: '{count} followers',
+            likes: '{count} likes',
             updated: 'Updated',
             empty: {
               title: 'No mods found',
@@ -227,12 +249,16 @@ const translations = defineTranslations({
           installed: {
             searchPlaceholder: 'Search installed mods...',
             actions: 'Actions',
+            disabled: 'Disabled',
+            restartHint: 'Mods were changed during this session. Restart the server for changes to take effect.',
             filter: {
               all: 'All',
               enabled: 'Enabled',
               disabled: 'Disabled',
               updates: 'Updates',
+              updatesCount: 'Updates ({count})',
               issues: 'Problems',
+              issuesCount: 'Problems ({count})',
             },
             summary: '{total} installed · {enabled} enabled · {disabled} disabled',
             unknownVersion: 'Unknown',
@@ -240,7 +266,8 @@ const translations = defineTranslations({
             tooLarge: 'Too large to identify',
             identifying: 'Identifying mods...',
             checkingUpdates: 'Checking for updates...',
-            identifyFailed: 'Mods could not be identified: {error}',
+            identifyFailed: 'Some mod metadata could not be loaded: {error}',
+            updateCheckFailed: 'Could not check for updates: {error}',
             columns: {
               mod: 'Mod',
               version: 'Version',
@@ -323,6 +350,7 @@ const translations = defineTranslations({
             notDetected:
               'The mod loader or Minecraft version of your server could not be detected. Make sure the selection matches your server.',
             waiting: 'Waiting {seconds} seconds for the download limit before installing {mod}…',
+            installingMain: 'Installing {mod}…',
             submit: 'Install',
             submitSwitch: 'Switch Version',
             dependencies: {
@@ -331,6 +359,7 @@ const translations = defineTranslations({
               noVersion: 'No version for this server',
               manual: 'Manual download',
               installing: 'Installing {mod}…',
+              installingStep: 'Installing dependency {mod} ({current} of {total})…',
               incompatible: 'This version does not work together with {mods}, which is installed.',
             },
             manual: {
@@ -339,6 +368,7 @@ const translations = defineTranslations({
               fromModrinth: 'Install the identical file from Modrinth',
               open: 'Open on CurseForge',
               upload: 'Upload the .jar',
+              noUpdatePermission: 'Uploading a mod requires file update permission.',
             },
           },
         },

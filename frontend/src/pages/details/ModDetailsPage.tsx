@@ -6,9 +6,11 @@ import {
   faBug,
   faCheck,
   faCode,
+  faCubes,
   faDownload,
   faGlobe,
   faRightLeft,
+  faSliders,
 } from '@fortawesome/free-solid-svg-icons';
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
 import { useQuery } from '@tanstack/react-query';
@@ -17,9 +19,9 @@ import { useNavigate, useParams } from 'react-router';
 import { httpErrorToHuman } from '@/api/axios.ts';
 import Button from '@/elements/buttons/Button.tsx';
 import ServerContentContainer from '@/elements/containers/ServerContentContainer.tsx';
-import Avatar from '@/elements/data-display/Avatar.tsx';
 import Badge from '@/elements/data-display/Badge.tsx';
 import Alert from '@/elements/feedback/Alert.tsx';
+import EmptyState from '@/elements/feedback/EmptyState.tsx';
 import Spinner from '@/elements/feedback/Spinner.tsx';
 import Divider from '@/elements/layout/Divider.tsx';
 import Group from '@/elements/layout/Group.tsx';
@@ -36,11 +38,16 @@ import * as curseforgeApi from '../../api/curseforge.ts';
 import { getProject, getProjectMembers } from '../../api/modrinth.ts';
 import InstallModModal from '../../components/InstallModModal.tsx';
 import LoaderBadge from '../../components/LoaderBadge.tsx';
+import ModIcon from '../../components/ModIcon.tsx';
 import ModMarkdown from '../../components/ModMarkdown.tsx';
+import { runsModLoader } from '../../components/ModsPageLayout.tsx';
+import ServerSoftwareModal from '../../components/ServerSoftwareModal.tsx';
 import { useInstalledMods } from '../../hooks/useInstalledMods.ts';
+import { useModEnvironment } from '../../hooks/useModEnvironment.ts';
 import { useProjectVersions } from '../../hooks/useProjectVersions.ts';
 import { fromModrinthProject, type ModProject, type ModVersion, type ProjectLink } from '../../lib/catalog.ts';
-import { isModLoader, type ModSource, modInstallerQueryKey, serverModsPath } from '../../lib/constants.ts';
+import { isModLoader, loaderLabel, type ModSource, modInstallerQueryKey, serverModsPath } from '../../lib/constants.ts';
+import { safeLink } from '../../lib/files.ts';
 import { formatCount } from '../../lib/versions.ts';
 import { useExtTranslations } from '../../translations.ts';
 import ModVersionsTab from './ModVersionsTab.tsx';
@@ -67,20 +74,23 @@ function ModDetailsPage({ source }: { source: ModSource }) {
   const { projectId } = useParams<{ projectId: string }>();
   const server = useServerStore((state) => state.server);
   const canInstall = useServerCan('files.create');
-  const canSwitch = useServerCan(['files.create', 'files.delete'], false);
+  const canSwitch = useServerCan(['files.create', 'files.update', 'files.delete'], false);
 
+  const { environment, loading: environmentLoading } = useModEnvironment();
   const { installedProject } = useInstalledMods();
+  const modded = !environment || runsModLoader(environment);
 
   const project = useQuery({
     queryKey: modInstallerQueryKey('project', source, projectId),
     queryFn: () => loadProject(server.uuid, source, projectId!),
-    enabled: !!projectId,
+    enabled: !!projectId && !environmentLoading && modded,
   });
-  const versions = useProjectVersions(source, project.data?.id);
+  const versions = useProjectVersions(source, project.data?.id, modded);
 
   const [tab, setTab] = useState<string | null>('description');
   const [installOpen, setInstallOpen] = useState(false);
   const [installVersionId, setInstallVersionId] = useState<string | null>(null);
+  const [softwareOpen, setSoftwareOpen] = useState(false);
 
   const goBack = () => {
     if ((window.history.state?.idx ?? 0) > 0) {
@@ -97,6 +107,36 @@ function ModDetailsPage({ source }: { source: ModSource }) {
 
   const data = project.data;
   const installed = data ? installedProject(source, data.id) : null;
+  const externalUrl = safeLink(data?.url);
+
+  if (environment && !runsModLoader(environment)) {
+    return (
+      <ServerContentContainer title={tExt('pages.server.mods.title', {})}>
+        <ServerSoftwareModal opened={softwareOpen} onClose={() => setSoftwareOpen(false)} />
+        <EmptyState
+          icon={faCubes}
+          title={
+            environment.minecraft
+              ? tExt('pages.server.mods.notModded.title', {})
+              : tExt('pages.server.mods.notModded.notMinecraftTitle', {})
+          }
+          description={
+            environment.minecraft && environment.software
+              ? tExt('pages.server.mods.notModded.description', { software: loaderLabel(environment.software.value) })
+              : tExt('pages.server.mods.notModded.notMinecraft', {})
+          }
+        >
+          <Button
+            variant='default'
+            leftSection={<FontAwesomeIcon icon={faSliders} />}
+            onClick={() => setSoftwareOpen(true)}
+          >
+            {tExt('pages.server.mods.notModded.details', {})}
+          </Button>
+        </EmptyState>
+      </ServerContentContainer>
+    );
+  }
 
   return (
     <ServerContentContainer title={data?.title ?? tExt('pages.server.mods.title', {})} hideTitleComponent>
@@ -108,7 +148,7 @@ function ModDetailsPage({ source }: { source: ModSource }) {
         <Alert color='red' title={tExt('pages.server.mods.details.notFound', {})}>
           {httpErrorToHuman(project.error)}
         </Alert>
-      ) : !data ? (
+      ) : environmentLoading || !data ? (
         <Spinner.Centered />
       ) : (
         <>
@@ -123,7 +163,7 @@ function ModDetailsPage({ source }: { source: ModSource }) {
           <Paper withBorder p='lg' radius='md' mb='md'>
             <Group justify='space-between' align='flex-start' gap='lg'>
               <Group align='flex-start' wrap='nowrap' gap='lg' style={{ flex: 1, minWidth: 0 }}>
-                <Avatar src={data.iconUrl} name={data.title} size={96} radius='md' />
+                <ModIcon url={data.iconUrl} name={data.title} size={96} />
                 <Stack gap={6} style={{ minWidth: 0 }}>
                   <Group gap='sm'>
                     <Title order={2}>{data.title}</Title>
@@ -177,17 +217,19 @@ function ModDetailsPage({ source }: { source: ModSource }) {
                         {tExt('pages.server.mods.button.install', {})}
                       </Button>
                     )}
-                <Button
-                  variant='default'
-                  onClick={() => {
-                    window.open(data.url, '_blank', 'noopener,noreferrer');
-                  }}
-                  leftSection={<FontAwesomeIcon icon={faArrowUpRightFromSquare} />}
-                >
-                  {source === 'curseforge'
-                    ? tExt('pages.server.mods.button.openCurseforge', {})
-                    : tExt('pages.server.mods.button.openModrinth', {})}
-                </Button>
+                {externalUrl && (
+                  <Button
+                    variant='default'
+                    onClick={() => {
+                      window.open(externalUrl, '_blank', 'noopener,noreferrer');
+                    }}
+                    leftSection={<FontAwesomeIcon icon={faArrowUpRightFromSquare} />}
+                  >
+                    {source === 'curseforge'
+                      ? tExt('pages.server.mods.button.openCurseforge', {})
+                      : tExt('pages.server.mods.button.openModrinth', {})}
+                  </Button>
+                )}
               </Stack>
             </Group>
 

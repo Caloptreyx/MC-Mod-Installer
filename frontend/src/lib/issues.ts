@@ -35,7 +35,17 @@ export interface IssueContext {
 }
 
 const projectKey = (source: ModSource, id: string) => `${source}:${id}`;
-const nameKey = (text: string) => text.toLowerCase().replace(/[^a-z0-9]/g, '');
+export const nameKey = (text: string) => text.toLowerCase().replace(/[^a-z0-9]/g, '');
+
+/** Cross-source name match by slug or title; empty keys (e.g. non-ASCII titles) never match. */
+export function sameModName(a: { slug: string; title: string }, b: { slug: string; title: string }): boolean {
+  const aSlug = nameKey(a.slug);
+  const bSlug = nameKey(b.slug);
+  if (aSlug && bSlug && aSlug === bSlug) return true;
+  const aTitle = nameKey(a.title);
+  const bTitle = nameKey(b.title);
+  return Boolean(aTitle && bTitle && aTitle === bTitle);
+}
 
 /** Whether the pack marker lists `mod`: by SHA-1 first (survives `.disabled` renames), then by path. */
 function inPack(mod: InstalledModFile, pack: PackMarker | null): boolean {
@@ -43,7 +53,9 @@ function inPack(mod: InstalledModFile, pack: PackMarker | null): boolean {
 
   const sha1 = mod.sha1?.toLowerCase();
   if (sha1 && pack.files.some((file) => file.sha1 === sha1)) return true;
-  const base = mod.fileName.endsWith(DISABLED_SUFFIX) ? mod.fileName.slice(0, -DISABLED_SUFFIX.length) : mod.fileName;
+  const base = mod.fileName.toLowerCase().endsWith(DISABLED_SUFFIX)
+    ? mod.fileName.slice(0, -DISABLED_SUFFIX.length)
+    : mod.fileName;
   const paths = [`mods/${base}`, `${MODS_ROOT}/${base}`];
   return pack.files.some((file) => paths.includes(file.path));
 }
@@ -69,7 +81,10 @@ export function withIssues(mods: IdentifiedMod[], context: IssueContext): Instal
   const isInstalled = (source: ModSource, id: string) => {
     if (installedKeys.has(projectKey(source, id))) return true;
     const summary = context.dependencies.get(projectKey(source, id));
-    return !!summary && (installedNames.has(nameKey(summary.slug)) || installedNames.has(nameKey(summary.title)));
+    if (!summary) return false;
+    const slug = nameKey(summary.slug);
+    const title = nameKey(summary.title);
+    return (Boolean(slug) && installedNames.has(slug)) || (Boolean(title) && installedNames.has(title));
   };
   const nameOf = (source: ModSource, id: string) => context.dependencies.get(projectKey(source, id))?.title ?? id;
 

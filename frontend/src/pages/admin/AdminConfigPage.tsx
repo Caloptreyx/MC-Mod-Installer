@@ -27,12 +27,16 @@ export default function AdminConfigPage() {
   const { t: tExt } = useExtTranslations();
   const { addToast } = useToast();
   const queryClient = useQueryClient();
+  const canRead = useAdminCan('modinstaller.read');
   const canManage = useAdminCan('modinstaller.manage');
-  const settings = useQuery({ queryKey: SETTINGS_KEY, queryFn: getAdminSettings });
+  const settings = useQuery({ queryKey: SETTINGS_KEY, queryFn: getAdminSettings, enabled: canRead });
 
   const [apiKey, setApiKey] = useState('');
   const [busy, setBusy] = useState<'save' | 'remove' | 'verify' | null>(null);
 
+  if (!canRead) {
+    return <Alert color='yellow'>{tExt('pages.admin.modinstaller.noPermission', {})}</Alert>;
+  }
   if (settings.isPending) {
     return (
       <Center py='lg'>
@@ -53,6 +57,7 @@ export default function AdminConfigPage() {
       } else {
         const saved = await saveCurseforgeKey(action === 'save' ? apiKey.trim() : '');
         queryClient.setQueryData(SETTINGS_KEY, saved);
+        await queryClient.invalidateQueries({ queryKey: modInstallerQueryKey('curseforge-status') });
         setApiKey('');
         addToast(
           action === 'save'
