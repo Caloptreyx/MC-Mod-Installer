@@ -134,11 +134,15 @@ function OverrideForm({ environment, onDone }: { environment: ServerEnvironment;
   const save = () => {
     if (!software || minecraftError || loaderError) return;
     setSaving(true);
-    saveOverride(serverUuid, {
-      software,
-      minecraftVersion: trimmedMinecraft || null,
-      loaderVersion: trimmedLoader || null,
-    })
+    saveOverride(
+      serverUuid,
+      {
+        software,
+        minecraftVersion: trimmedMinecraft || null,
+        loaderVersion: trimmedLoader || null,
+      },
+      environment.pinned,
+    )
       .then(async () => {
         await refresh();
         addToast(tExt('pages.server.mods.environment.override.saved', {}), 'success');
@@ -201,7 +205,7 @@ export default function ServerSoftwareModal({ opened, onClose }: { opened: boole
 
   const doClear = () => {
     setClearing(true);
-    clearOverride(serverUuid)
+    clearOverride(serverUuid, environment?.pinned)
       .then(async () => {
         await refresh();
         addToast(tExt('pages.server.mods.environment.override.cleared', {}), 'success');
@@ -289,7 +293,7 @@ export default function ServerSoftwareModal({ opened, onClose }: { opened: boole
               </Button>
             )}
             {(environment.override || environment.evidence.some((evidence) => evidence.source === 'override')) &&
-              canDelete && (
+              (canDelete || (environment.pinned.length > 0 && canWrite)) && (
                 <Button
                   variant='default'
                   color='red'
