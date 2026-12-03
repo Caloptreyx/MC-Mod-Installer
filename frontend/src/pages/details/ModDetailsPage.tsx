@@ -2,6 +2,7 @@ import { faDiscord } from '@fortawesome/free-brands-svg-icons';
 import {
   faArrowLeft,
   faArrowUpRightFromSquare,
+  faBan,
   faBook,
   faBug,
   faCheck,
@@ -42,12 +43,14 @@ import ModIcon from '../../components/ModIcon.tsx';
 import ModMarkdown from '../../components/ModMarkdown.tsx';
 import { runsModLoader } from '../../components/ModsPageLayout.tsx';
 import ServerSoftwareModal from '../../components/ServerSoftwareModal.tsx';
+import { useCurseforgeStatus } from '../../hooks/useCurseforgeStatus.ts';
 import { useInstalledMods } from '../../hooks/useInstalledMods.ts';
 import { useModEnvironment } from '../../hooks/useModEnvironment.ts';
 import { useProjectVersions } from '../../hooks/useProjectVersions.ts';
 import { fromModrinthProject, type ModProject, type ModVersion, type ProjectLink } from '../../lib/catalog.ts';
 import { isModLoader, loaderLabel, type ModSource, modInstallerQueryKey, serverModsPath } from '../../lib/constants.ts';
 import { safeLink } from '../../lib/files.ts';
+import { isProjectBlocked } from '../../lib/policies.ts';
 import { formatCount } from '../../lib/versions.ts';
 import { useExtTranslations } from '../../translations.ts';
 import ModVersionsTab from './ModVersionsTab.tsx';
@@ -77,6 +80,7 @@ function ModDetailsPage({ source }: { source: ModSource }) {
   const canSwitch = useServerCan(['files.create', 'files.update', 'files.delete'], false);
 
   const { environment, loading: environmentLoading } = useModEnvironment();
+  const { blockedProjects } = useCurseforgeStatus();
   const { installedProject } = useInstalledMods();
   const modded = !environment || runsModLoader(environment);
 
@@ -107,6 +111,7 @@ function ModDetailsPage({ source }: { source: ModSource }) {
 
   const data = project.data;
   const installed = data ? installedProject(source, data.id) : null;
+  const policyBlocked = !!data && isProjectBlocked(blockedProjects, data);
   const externalUrl = safeLink(data?.url);
 
   if (environment && !runsModLoader(environment)) {
@@ -160,6 +165,12 @@ function ModDetailsPage({ source }: { source: ModSource }) {
             initialVersionId={installVersionId}
           />
 
+          {policyBlocked && (
+            <Alert color='red' icon={<FontAwesomeIcon icon={faBan} />} mb='md'>
+              {tExt('pages.server.mods.policy.blockedAlert', {})}
+            </Alert>
+          )}
+
           <Paper withBorder p='lg' radius='md' mb='md'>
             <Group justify='space-between' align='flex-start' gap='lg'>
               <Group align='flex-start' wrap='nowrap' gap='lg' style={{ flex: 1, minWidth: 0 }}>
@@ -167,6 +178,11 @@ function ModDetailsPage({ source }: { source: ModSource }) {
                 <Stack gap={6} style={{ minWidth: 0 }}>
                   <Group gap='sm'>
                     <Title order={2}>{data.title}</Title>
+                    {policyBlocked && (
+                      <Badge color='red' variant='light' leftSection={<FontAwesomeIcon icon={faBan} />}>
+                        {tExt('pages.server.mods.policy.blockedBadge', {})}
+                      </Badge>
+                    )}
                     {installed && (
                       <Badge color='green' variant='light' leftSection={<FontAwesomeIcon icon={faCheck} />}>
                         {installed.enabled
@@ -206,17 +222,18 @@ function ModDetailsPage({ source }: { source: ModSource }) {
               </Group>
 
               <Stack gap='xs' align='stretch'>
-                {installed
-                  ? canSwitch && (
-                      <Button leftSection={<FontAwesomeIcon icon={faRightLeft} />} onClick={() => openInstall(null)}>
-                        {tExt('pages.server.mods.button.switchVersion', {})}
-                      </Button>
-                    )
-                  : canInstall && (
-                      <Button leftSection={<FontAwesomeIcon icon={faDownload} />} onClick={() => openInstall(null)}>
-                        {tExt('pages.server.mods.button.install', {})}
-                      </Button>
-                    )}
+                {!policyBlocked &&
+                  (installed
+                    ? canSwitch && (
+                        <Button leftSection={<FontAwesomeIcon icon={faRightLeft} />} onClick={() => openInstall(null)}>
+                          {tExt('pages.server.mods.button.switchVersion', {})}
+                        </Button>
+                      )
+                    : canInstall && (
+                        <Button leftSection={<FontAwesomeIcon icon={faDownload} />} onClick={() => openInstall(null)}>
+                          {tExt('pages.server.mods.button.install', {})}
+                        </Button>
+                      ))}
                 {externalUrl && (
                   <Button
                     variant='default'
@@ -297,7 +314,7 @@ function ModDetailsPage({ source }: { source: ModSource }) {
                 loading={versions.isLoading}
                 error={versions.error ? httpErrorToHuman(versions.error) : null}
                 installed={installed}
-                canInstall={installed ? canSwitch : canInstall}
+                canInstall={!policyBlocked && (installed ? canSwitch : canInstall)}
                 onInstall={openInstall}
               />
             </Tabs.Panel>

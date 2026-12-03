@@ -1,4 +1,4 @@
-import { faCheck, faClock, faDownload, faHeart, faRightLeft } from '@fortawesome/free-solid-svg-icons';
+import { faBan, faCheck, faClock, faDownload, faHeart, faRightLeft } from '@fortawesome/free-solid-svg-icons';
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
 import Button from '@/elements/buttons/Button.tsx';
 import Badge from '@/elements/data-display/Badge.tsx';
@@ -19,6 +19,7 @@ import { useExtTranslations } from '../../translations.ts';
 export default function ModCard({
   mod,
   installed,
+  blocked = false,
   canInstall,
   canSwitch,
   onOpen,
@@ -26,6 +27,7 @@ export default function ModCard({
 }: {
   mod: ModSummary;
   installed: InstalledMod | null;
+  blocked?: boolean;
   canInstall: boolean;
   canSwitch: boolean;
   onOpen: () => void;
@@ -35,7 +37,7 @@ export default function ModCard({
 
   const loaders = [...new Set(mod.loaders.filter(isModLoader))];
   const categories = mod.categories.filter((category) => !isModLoader(category)).slice(0, 3);
-  const showAction = installed ? canSwitch : canInstall;
+  const showAction = !blocked && (installed ? canSwitch : canInstall);
 
   return (
     <Card hoverable p='md' h='100%' onClick={onOpen}>
@@ -86,6 +88,11 @@ export default function ModCard({
             {mod.clientOnly && (
               <Badge variant='light' color='gray' size='sm'>
                 {tExt('pages.server.mods.issues.clientOnlyShort', {})}
+              </Badge>
+            )}
+            {blocked && (
+              <Badge variant='light' color='red' size='sm' leftSection={<FontAwesomeIcon icon={faBan} />}>
+                {tExt('pages.server.mods.policy.blockedBadge', {})}
               </Badge>
             )}
           </Group>

@@ -31,6 +31,7 @@ import { useToast } from '@/providers/ToastProvider.tsx';
 import { useTranslations } from '@/providers/TranslationProvider.tsx';
 import { useServerStore } from '@/stores/server.ts';
 import { getVersionsByHashes } from '../api/modrinth.ts';
+import { useCurseforgeStatus } from '../hooks/useCurseforgeStatus.ts';
 import { type DependencyEntry, useDependencies } from '../hooks/useDependencies.ts';
 import { useGameVersions } from '../hooks/useGameVersions.ts';
 import { type InstalledMod, useInstalledMods } from '../hooks/useInstalledMods.ts';
@@ -41,6 +42,7 @@ import { fromModrinthVersion, type ModVersion } from '../lib/catalog.ts';
 import { curseforgeFileUrl, isModLoader, loaderLabel, type ModSource, modInstallerQueryKey } from '../lib/constants.ts';
 import { sameModName } from '../lib/issues.ts';
 import { canDownload, installUploadedJar, installVersion, targetName } from '../lib/modActions.ts';
+import { isProjectBlocked } from '../lib/policies.ts';
 import { installableLoaders, matchesFilter, platformMismatch, preferredVersion } from '../lib/versions.ts';
 import { useExtTranslations } from '../translations.ts';
 import ChannelBadge from './ChannelBadge.tsx';
@@ -105,11 +107,13 @@ function DependencyList({
   selected,
   onToggle,
   isInstalled,
+  blockedProjects,
 }: {
   entries: DependencyEntry[];
   selected: ReadonlySet<string>;
   onToggle: (id: string, checked: boolean) => void;
   isInstalled: (entry: DependencyEntry) => boolean;
+  blockedProjects: readonly string[];
 }) {
   const { t: tExt } = useExtTranslations();
   const required = entries.filter((entry) => entry.relation === 'required');
@@ -125,7 +129,8 @@ function DependencyList({
             </Text>
             {required.map((entry) => {
               const installed = isInstalled(entry);
-              const installable = !installed && !!entry.version && canDownload(entry.version);
+              const policyBlocked = isProjectBlocked(blockedProjects, entry.project);
+              const installable = !installed && !policyBlocked && !!entry.version && canDownload(entry.version);
               return (
                 <Group key={entry.project.id} justify='space-between' wrap='nowrap' gap='xs'>
                   <Checkbox
@@ -134,14 +139,16 @@ function DependencyList({
                     disabled={!installable}
                     onChange={(event) => onToggle(entry.project.id, event.currentTarget.checked)}
                   />
-                  <Text size='xs' c='dimmed' ta='right'>
+                  <Text size='xs' c={policyBlocked ? 'red' : 'dimmed'} ta='right'>
                     {installed
                       ? tExt('pages.server.mods.installModal.dependencies.installed', {})
-                      : !entry.version
-                        ? tExt('pages.server.mods.installModal.dependencies.noVersion', {})
-                        : !canDownload(entry.version)
-                          ? tExt('pages.server.mods.installModal.dependencies.manual', {})
-                          : entry.version.versionNumber}
+                      : policyBlocked
+                        ? tExt('pages.server.mods.policy.blockedBadge', {})
+                        : !entry.version
+                          ? tExt('pages.server.mods.installModal.dependencies.noVersion', {})
+                          : !canDownload(entry.version)
+                            ? tExt('pages.server.mods.installModal.dependencies.manual', {})
+                            : entry.version.versionNumber}
                   </Text>
                 </Group>
               );
@@ -274,6 +281,8 @@ function InstallModForm({
   const canDelete = useServerCan('files.delete');
 
   const { environment, loading: environmentLoading, serverLoaders, minecraftVersion } = useModEnvironment();
+  const { blockedProjects } = useCurseforgeStatus();
+  const policyBlocked = isProjectBlocked(blockedProjects, project);
   const {
     data: versions,
     isLoading: versionsLoading,
@@ -439,11 +448,17 @@ function InstallModForm({
     setSelectedDependencies(
       new Set(
         (dependencies.data ?? [])
-          .filter((entry) => entry.relation === 'required' && entry.version && canDownload(entry.version))
+          .filter(
+            (entry) =>
+              entry.relation === 'required' &&
+              !isProjectBlocked(blockedProjects, entry.project) &&
+              entry.version &&
+              canDownload(entry.version),
+          )
           .map((entry) => entry.project.id),
       ),
     );
-  }, [dependencies.data]);
+  }, [dependencies.data, blockedProjects]);
 
   const finish = (version: ModVersion) => {
     markRestartNeeded(serverUuid);
@@ -470,6 +485,7 @@ function InstallModForm({
       const extra = (dependencies.data ?? []).filter(
         (entry) =>
           entry.relation === 'required' &&
+          !isProjectBlocked(blockedProjects, entry.project) &&
           entry.version &&
           selectedDependencies.has(entry.project.id) &&
           !isInstalled(entry),
@@ -522,6 +538,7 @@ function InstallModForm({
 
   const missingPermission = !canCreate || (replacing && !canDelete) || (sameNameReplace && !canUpdate);
   const blocked =
+    policyBlocked ||
     (wrongPlatform && !overridePlatform) ||
     (needsPackConfirmation && !packConfirmed) ||
     alreadyInstalled ||
@@ -532,6 +549,11 @@ function InstallModForm({
       {/* The body scrolls on its own, so it never slides under the modal title (themes may make it see-through). */}
       <ScrollArea.Autosize mah='calc(100dvh - 16rem)' type='auto' offsetScrollbars>
         <Stack gap='md'>
+          {policyBlocked && (
+            <Alert color='red' icon={<FontAwesomeIcon icon={faTriangleExclamation} />}>
+              {tExt('pages.server.mods.policy.blockedAlert', {})}
+            </Alert>
+          )}
           <Group grow align='flex-end'>
             <Select
               label={tExt('pages.server.mods.installModal.loader', {})}
@@ -668,6 +690,7 @@ function InstallModForm({
               entries={dependencies.data ?? []}
               selected={selectedDependencies}
               isInstalled={isInstalled}
+              blockedProjects={blockedProjects}
               onToggle={(id, checked) =>
                 setSelectedDependencies((previous) => {
                   const next = new Set(previous);

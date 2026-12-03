@@ -1,4 +1,12 @@
-import { faBoxOpen, faFilterCircleXmark, faMagnifyingGlass } from '@fortawesome/free-solid-svg-icons';
+import {
+  faBoxOpen,
+  faCheck,
+  faDownload,
+  faFilterCircleXmark,
+  faMagnifyingGlass,
+  faRightLeft,
+  faStar,
+} from '@fortawesome/free-solid-svg-icons';
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
 import { SimpleGrid, Skeleton } from '@mantine/core';
 import { useDebouncedValue } from '@mantine/hooks';
@@ -7,6 +15,7 @@ import { useEffect, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router';
 import { httpErrorToHuman } from '@/api/axios.ts';
 import Button from '@/elements/buttons/Button.tsx';
+import Badge from '@/elements/data-display/Badge.tsx';
 import Card from '@/elements/data-display/Card.tsx';
 import { Pagination } from '@/elements/data-display/Table.tsx';
 import Alert from '@/elements/feedback/Alert.tsx';
@@ -15,6 +24,7 @@ import Select from '@/elements/input/Select.tsx';
 import Switch from '@/elements/input/Switch.tsx';
 import TextInput from '@/elements/input/TextInput.tsx';
 import Group from '@/elements/layout/Group.tsx';
+import Paper from '@/elements/layout/Paper.tsx';
 import SegmentedControl from '@/elements/layout/SegmentedControl.tsx';
 import Stack from '@/elements/layout/Stack.tsx';
 import ConditionalTooltip from '@/elements/overlays/ConditionalTooltip.tsx';
@@ -24,15 +34,18 @@ import { useServerStore } from '@/stores/server.ts';
 import * as curseforgeApi from '../../api/curseforge.ts';
 import * as modrinthApi from '../../api/modrinth.ts';
 import InstallModModal, { type InstallModProject } from '../../components/InstallModModal.tsx';
+import ModIcon from '../../components/ModIcon.tsx';
 import ModsPageLayout from '../../components/ModsPageLayout.tsx';
 import ProviderMark from '../../components/ProviderMark.tsx';
+import RestartBanner from '../../components/RestartBanner.tsx';
 import { useCurseforgeStatus } from '../../hooks/useCurseforgeStatus.ts';
 import { useGameVersions } from '../../hooks/useGameVersions.ts';
 import { useInstalledMods } from '../../hooks/useInstalledMods.ts';
 import { useModEnvironment } from '../../hooks/useModEnvironment.ts';
 import { BROWSE_SORTS, type BrowseSort, parseBrowseParams } from '../../lib/browseParams.ts';
-import { fromModrinthHit, type ModSummary } from '../../lib/catalog.ts';
+import { fromModrinthHit, fromModrinthProject, type ModSummary } from '../../lib/catalog.ts';
 import { loaderLabel, MOD_LOADERS, type ModSource, modInstallerQueryKey, projectPath } from '../../lib/constants.ts';
+import { isProjectBlocked, parseRecommendedRef } from '../../lib/policies.ts';
 import { useExtTranslations } from '../../translations.ts';
 import ModCard from './ModCard.tsx';
 
@@ -40,6 +53,52 @@ const PER_PAGE = 18;
 /** Both sources refuse offsets past this many results. */
 const MAX_RESULTS = 10_000;
 const SOURCES: readonly ModSource[] = ['modrinth', 'curseforge'];
+
+async function loadRecommendedMods(
+  serverUuid: string,
+  refs: readonly string[],
+  curseforgeEnabled: boolean,
+  blockedProjects: readonly string[],
+): Promise<ModSummary[]> {
+  const parsed = refs
+    .map(parseRecommendedRef)
+    .filter((entry): entry is { source: ModSource; id: string } => entry !== null);
+
+  const modrinthIds = [...new Set(parsed.filter((entry) => entry.source === 'modrinth').map((entry) => entry.id))];
+  const curseforgeIds = curseforgeEnabled
+    ? [...new Set(parsed.filter((entry) => entry.source === 'curseforge').map((entry) => entry.id))]
+    : [];
+
+  const [mrProjects, cfProjects] = await Promise.all([
+    modrinthIds.length > 0 ? modrinthApi.getProjects(modrinthIds).catch(() => []) : Promise.resolve([]),
+    curseforgeIds.length > 0
+      ? curseforgeApi.getSummaries(serverUuid, curseforgeIds.slice(0, 50)).catch(() => [])
+      : Promise.resolve([]),
+  ]);
+
+  const byKey = new Map<string, ModSummary>();
+  for (const project of mrProjects) {
+    const summary = fromModrinthProject(project);
+    byKey.set(`modrinth:${project.id.toLowerCase()}`, summary);
+    byKey.set(`modrinth:${project.slug.toLowerCase()}`, summary);
+  }
+  for (const summary of cfProjects) {
+    byKey.set(`curseforge:${summary.id.toLowerCase()}`, summary);
+  }
+
+  const ordered: ModSummary[] = [];
+  const seen = new Set<string>();
+  for (const ref of parsed) {
+    const summary = byKey.get(`${ref.source}:${ref.id}`);
+    if (!summary) continue;
+    const dedupe = `${summary.source}:${summary.id}`;
+    if (seen.has(dedupe) || isProjectBlocked(blockedProjects, summary)) continue;
+    seen.add(dedupe);
+    ordered.push(summary);
+  }
+
+  return ordered;
+}
 
 export default function BrowseModsPage() {
   const { t: tExt } = useExtTranslations();
@@ -110,6 +169,28 @@ export default function BrowseModsPage() {
     queryFn: () => (source === 'curseforge' ? curseforgeApi.getCategories(server.uuid) : modrinthApi.getCategories()),
     enabled: source === 'modrinth' || curseforge.enabled,
     staleTime: 60 * 60 * 1000,
+  });
+
+  const showRecommended =
+    !urlQuery &&
+    !category &&
+    !params.get('loader') &&
+    !params.get('version') &&
+    page === 1 &&
+    curseforge.recommendedProjects.length > 0;
+
+  const recommended = useQuery({
+    queryKey: modInstallerQueryKey(
+      'recommended-mods',
+      server.uuid,
+      curseforge.recommendedProjects,
+      curseforge.enabled,
+      curseforge.blockedProjects,
+    ),
+    queryFn: () =>
+      loadRecommendedMods(server.uuid, curseforge.recommendedProjects, curseforge.enabled, curseforge.blockedProjects),
+    enabled: showRecommended && !curseforge.isPending,
+    staleTime: 10 * 60 * 1000,
   });
 
   const search = useQuery({
@@ -195,6 +276,86 @@ export default function BrowseModsPage() {
       />
 
       <Stack gap='md'>
+        <RestartBanner />
+
+        {showRecommended && (recommended.data?.length ?? 0) > 0 && (
+          <Card p='sm'>
+            <Stack gap='xs'>
+              <Group gap='xs'>
+                <FontAwesomeIcon icon={faStar} />
+                <Text fw={600} size='sm'>
+                  {tExt('pages.server.mods.browse.recommendedTitle', {})}
+                </Text>
+              </Group>
+              <SimpleGrid cols={{ base: 1, sm: 2, xl: 3 }} spacing='xs'>
+                {recommended.data!.map((mod) => {
+                  const installed = installedProject(mod.source, mod.id);
+                  const showAction = installed ? canSwitch : canInstall;
+                  return (
+                    <Paper
+                      key={`rec-${mod.source}:${mod.id}`}
+                      withBorder
+                      p='xs'
+                      radius='md'
+                      style={{ cursor: 'pointer' }}
+                      onClick={() =>
+                        navigate(
+                          projectPath(server.uuidShort, mod.source, mod.source === 'modrinth' ? mod.slug : mod.id),
+                        )
+                      }
+                    >
+                      <Group justify='space-between' wrap='nowrap' gap='xs'>
+                        <Group wrap='nowrap' gap='sm' style={{ minWidth: 0, flex: 1 }}>
+                          <ModIcon url={mod.iconUrl} name={mod.title} size={36} />
+                          <Stack gap={2} style={{ minWidth: 0 }}>
+                            <Group gap={6} wrap='nowrap'>
+                              <Text fw={600} size='sm' truncate>
+                                {mod.title}
+                              </Text>
+                              {installed && (
+                                <Badge
+                                  color={installed.enabled ? 'green' : 'gray'}
+                                  variant='light'
+                                  size='xs'
+                                  leftSection={installed.enabled ? <FontAwesomeIcon icon={faCheck} /> : undefined}
+                                  style={{ flexShrink: 0 }}
+                                >
+                                  {installed.enabled
+                                    ? tExt('pages.server.mods.button.installed', {})
+                                    : tExt('pages.server.mods.installed.disabled', {})}
+                                </Badge>
+                              )}
+                            </Group>
+                            <Text size='xs' c='dimmed' truncate>
+                              {mod.description}
+                            </Text>
+                          </Stack>
+                        </Group>
+                        {showAction && (
+                          <Button
+                            size='compact-xs'
+                            variant='light'
+                            leftSection={<FontAwesomeIcon icon={installed ? faRightLeft : faDownload} />}
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              setInstallTarget(mod);
+                              setInstallOpen(true);
+                            }}
+                          >
+                            {installed
+                              ? tExt('pages.server.mods.button.switchVersion', {})
+                              : tExt('pages.server.mods.button.install', {})}
+                          </Button>
+                        )}
+                      </Group>
+                    </Paper>
+                  );
+                })}
+              </SimpleGrid>
+            </Stack>
+          </Card>
+        )}
+
         <Card p='md'>
           <Stack gap='sm'>
             <Group gap='sm' wrap='wrap'>
@@ -342,6 +503,7 @@ export default function BrowseModsPage() {
                   key={`${mod.source}:${mod.id}`}
                   mod={mod}
                   installed={installedProject(mod.source, mod.id)}
+                  blocked={isProjectBlocked(curseforge.blockedProjects, mod)}
                   canInstall={canInstall}
                   canSwitch={canSwitch}
                   onOpen={() =>
