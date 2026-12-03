@@ -2,7 +2,7 @@
 name = "dev_caloptreyx_modinstaller"
 description = "Browse, install and manage Minecraft mods from Modrinth and CurseForge."
 authors = ["Caloptreyx"]
-version = "1.0.4"
+version = "1.1.0"
 edition = { workspace = true }
 
 [dependencies]
