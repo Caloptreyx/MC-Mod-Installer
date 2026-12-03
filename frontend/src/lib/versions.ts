@@ -77,3 +77,31 @@ export function isValidLoaderVersion(value: string): boolean {
   const trimmed = value.trim().replace(/^#+/, '');
   return trimmed.length > 0 && trimmed.length <= 64 && /[0-9]/.test(trimmed) && /^[A-Za-z0-9._+-]+$/.test(trimmed);
 }
+
+const MC_PREFIX_RE =
+  /(?:^|[\s_-])(?:mc[-_ ]*)?(?:1\.\d+(?:\.\d+)?|2[5-9]\.\d+(?:\.\d+)?)(?:[-_ ]+(?:fabric|forge|neoforge|quilt))?[-_ ]+(?=v?\d+\.\d+)/gi;
+
+/**
+ * Extracts the mod's major semver number from version strings like `1.4.2`, `mc1.21.1-0.6.13`,
+ * `jei-1.21.1-fabric-19.21.0.247`, or `Sodium 1.0.0 (Fabric 1.21.1)`.
+ */
+export function extractMajorVersion(version: string | null | undefined): number | null {
+  if (!version) return null;
+  const cleaned = version
+    .replace(/\([^)]*\)/g, ' ')
+    .replace(/\[[^\]]*\]/g, ' ')
+    .replace(/\+[^\s]*/g, '')
+    .replace(MC_PREFIX_RE, ' ')
+    .trim();
+  const match = /(?:^|[\s_-])v?(\d+)\.\d+/i.exec(cleaned);
+  if (!match) return null;
+  const major = Number.parseInt(match[1], 10);
+  return Number.isFinite(major) ? major : null;
+}
+
+/** Whether updating from `from` to `to` increases the major version (e.g. `1.x` -> `2.x` or `0.x` -> `1.x`). */
+export function isMajorVersionBump(from: string | null | undefined, to: string | null | undefined): boolean {
+  const fromMajor = extractMajorVersion(from);
+  const toMajor = extractMajorVersion(to);
+  return fromMajor !== null && toMajor !== null && toMajor > fromMajor;
+}

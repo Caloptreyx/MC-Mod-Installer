@@ -84,6 +84,7 @@ export interface ModrinthVersion {
   downloads: number;
   files: ModrinthVersionFile[];
   dependencies?: ModrinthDependency[];
+  changelog?: string | null;
 }
 
 export interface ModrinthTeamMember {

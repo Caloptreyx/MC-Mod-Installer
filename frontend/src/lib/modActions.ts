@@ -1,6 +1,7 @@
 import { AxiosError } from 'axios';
 import { axiosInstance, httpErrorToHuman } from '@/api/axios.ts';
 import deleteFiles from '@/api/server/files/deleteFiles.ts';
+import getFileContent from '@/api/server/files/getFileContent.ts';
 import getFileUploadUrl from '@/api/server/files/getFileUploadUrl.ts';
 import renameFiles from '@/api/server/files/renameFiles.ts';
 import saveFileContent from '@/api/server/files/saveFileContent.ts';
@@ -9,6 +10,7 @@ import verifyModFile, { type VerifyAlgorithm } from '../api/server/verifyModFile
 import { getExtTranslations } from '../translations.ts';
 import { DISABLED_SUFFIX, MODS_ROOT, OVERRIDE_FILE, type Software } from './constants.ts';
 import { isAllowedDownload, isSafeJarName, temporaryUploadName, toggledModFileName } from './files.ts';
+import { mergeConfigFile, type SoftwareOverrideData } from './pinned.ts';
 
 /** An installed file as the actions need it. */
 export interface ModFileRef {
@@ -306,18 +308,121 @@ export async function deleteMod(serverUuid: string, mod: ModFileRef): Promise<vo
   expectDeleted({ deleted: await remove(serverUuid, MODS_ROOT, [mod.fileName]) }, mod.fileName);
 }
 
-export interface SoftwareOverride {
+/** Deletes multiple mod files at once, returning how many were removed. */
+export async function deleteMods(serverUuid: string, files: string[]): Promise<number> {
+  if (files.length === 0) return 0;
+  return remove(serverUuid, MODS_ROOT, files);
+}
+
+export interface UploadModJarsResult {
+  uploaded: string[];
+  skipped: { name: string; reason: 'invalid' | 'exists' }[];
+}
+
+/**
+ * Validates and uploads one or more `.jar` files directly into `/mods` via Wings upload URL.
+ * Rejects unsafe filenames, non-jars, sources jars, and collisions with existing mod files.
+ */
+export async function uploadModJars(
+  serverUuid: string,
+  files: readonly File[],
+  existing: ReadonlySet<string>,
+): Promise<UploadModJarsResult> {
+  const existingLower = lower(existing);
+  const valid: File[] = [];
+  const skipped: { name: string; reason: 'invalid' | 'exists' }[] = [];
+  const batchSeen = new Set<string>();
+
+  for (const file of files) {
+    if (!isSafeJarName(file.name)) {
+      skipped.push({ name: file.name, reason: 'invalid' });
+      continue;
+    }
+    const lowerName = file.name.toLowerCase();
+    if (
+      existingLower.has(lowerName) ||
+      existingLower.has(`${lowerName}${DISABLED_SUFFIX}`) ||
+      batchSeen.has(lowerName)
+    ) {
+      skipped.push({ name: file.name, reason: 'exists' });
+      continue;
+    }
+    batchSeen.add(lowerName);
+    valid.push(file);
+  }
+
+  if (valid.length === 0) {
+    return { uploaded: [], skipped };
+  }
+
+  const { url } = await getFileUploadUrl(serverUuid, MODS_ROOT);
+  const form = new FormData();
+  for (const file of valid) {
+    form.append('files', file, file.name);
+  }
+  try {
+    await axiosInstance.post(url, form, { headers: { 'Content-Type': 'multipart/form-data' } });
+  } catch (error) {
+    throw new ModActionError(t()('pages.server.mods.errors.uploadFailed', { error: httpErrorToHuman(error) }));
+  }
+
+  return { uploaded: valid.map((file) => file.name), skipped };
+}
+
+export interface SoftwareOverride extends SoftwareOverrideData {
   software: Software;
-  minecraftVersion: string | null;
-  loaderVersion: string | null;
 }
 
-/** Writes `/.mc-mod-installer.json`, which detection ranks above everything else. */
-export async function saveOverride(serverUuid: string, value: SoftwareOverride): Promise<void> {
-  const content = JSON.stringify({ override: value, setAt: new Date().toISOString() }, null, 2);
-  await saveFileContent(serverUuid, `/${OVERRIDE_FILE}`, `${content}\n`);
+async function readExistingConfigText(
+  serverUuid: string,
+  fallback?: { override?: SoftwareOverride | null; pinned?: readonly string[] },
+): Promise<string | null> {
+  try {
+    const blob = await getFileContent(serverUuid, `/${OVERRIDE_FILE}`);
+    return await blob.text();
+  } catch {
+    if (!fallback) return null;
+    const doc: Record<string, unknown> = {};
+    if (fallback.override) doc.override = fallback.override;
+    if (fallback.pinned && fallback.pinned.length > 0) doc.pinned = [...fallback.pinned];
+    return Object.keys(doc).length > 0 ? JSON.stringify(doc) : null;
+  }
 }
 
-export async function clearOverride(serverUuid: string): Promise<void> {
-  expectDeleted({ deleted: await remove(serverUuid, '/', [OVERRIDE_FILE]) }, OVERRIDE_FILE);
+/** Writes the software override in `/.mc-mod-installer.json`, preserving any `pinned` list. */
+export async function saveOverride(
+  serverUuid: string,
+  value: SoftwareOverride,
+  fallbackPinned?: readonly string[],
+): Promise<void> {
+  const existing = await readExistingConfigText(serverUuid, { pinned: fallbackPinned });
+  const content = mergeConfigFile(existing, { override: value }) ?? '{}\n';
+  await saveFileContent(serverUuid, `/${OVERRIDE_FILE}`, content);
+}
+
+/** Clears the software override from `/.mc-mod-installer.json`, preserving `pinned` if non-empty. */
+export async function clearOverride(serverUuid: string, fallbackPinned?: readonly string[]): Promise<void> {
+  const existing = await readExistingConfigText(serverUuid, { pinned: fallbackPinned });
+  const content = mergeConfigFile(existing, { override: null });
+  if (content === null) {
+    expectDeleted({ deleted: await remove(serverUuid, '/', [OVERRIDE_FILE]) }, OVERRIDE_FILE);
+  } else {
+    await saveFileContent(serverUuid, `/${OVERRIDE_FILE}`, content);
+  }
+}
+
+/** Updates `pinned` in `/.mc-mod-installer.json` while preserving any manual software override. */
+export async function savePinnedMods(
+  serverUuid: string,
+  pinned: readonly string[],
+  fallbackOverride?: SoftwareOverride | null,
+): Promise<void> {
+  const existing = await readExistingConfigText(serverUuid, { override: fallbackOverride });
+  const content = mergeConfigFile(existing, { pinned });
+  if (content === null) {
+    // Write empty JSON object so `files.delete` is never required just to unpin the last mod.
+    await saveFileContent(serverUuid, `/${OVERRIDE_FILE}`, '{}\n');
+  } else {
+    await saveFileContent(serverUuid, `/${OVERRIDE_FILE}`, content);
+  }
 }

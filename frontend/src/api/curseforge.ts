@@ -105,10 +105,28 @@ const toVersion = (version: z.infer<typeof versionSchema>): ModVersion => ({
   })),
 });
 
-/** Whether an administrator configured CurseForge. */
-export async function getStatus(serverUuid: string): Promise<boolean> {
+export interface ModInstallerServerStatus {
+  curseforge: boolean;
+  blockedProjects: string[];
+  recommendedProjects: string[];
+}
+
+/** Whether an administrator configured CurseForge, plus admin mod policies. */
+export async function getStatus(serverUuid: string): Promise<ModInstallerServerStatus> {
   const { data } = await axiosInstance.get(`${base(serverUuid)}/status`);
-  return data.curseforge === true;
+  return {
+    curseforge: data.curseforge === true,
+    blockedProjects: Array.isArray(data.blocked_projects) ? data.blocked_projects : [],
+    recommendedProjects: Array.isArray(data.recommended_projects) ? data.recommended_projects : [],
+  };
+}
+
+/** Fetches the HTML changelog for a specific CurseForge file. */
+export async function getFileChangelog(serverUuid: string, projectId: string, fileId: string): Promise<string> {
+  const { data } = await axiosInstance.get(
+    `${base(serverUuid)}/projects/${encodeURIComponent(projectId)}/files/${encodeURIComponent(fileId)}/changelog`,
+  );
+  return typeof data.changelog === 'string' ? data.changelog : '';
 }
 
 export interface CurseforgeSearchParams {

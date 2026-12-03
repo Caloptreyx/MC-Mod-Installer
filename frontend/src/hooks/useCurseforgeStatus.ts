@@ -3,8 +3,18 @@ import { useServerStore } from '@/stores/server.ts';
 import { getStatus } from '../api/curseforge.ts';
 import { modInstallerQueryKey } from '../lib/constants.ts';
 
-/** Whether an administrator configured CurseForge, plus loading state so pages don't bounce sources. */
-export function useCurseforgeStatus(): { enabled: boolean; isPending: boolean } {
+const EMPTY: string[] = [];
+
+/**
+ * Whether an administrator configured CurseForge, plus blocked/recommended project policies
+ * and loading state so pages don't bounce sources.
+ */
+export function useCurseforgeStatus(): {
+  enabled: boolean;
+  blockedProjects: string[];
+  recommendedProjects: string[];
+  isPending: boolean;
+} {
   const serverUuid = useServerStore((state) => state.server.uuid);
   const { data, isPending } = useQuery({
     queryKey: modInstallerQueryKey('curseforge-status', serverUuid),
@@ -14,7 +24,9 @@ export function useCurseforgeStatus(): { enabled: boolean; isPending: boolean } 
   });
 
   return {
-    enabled: data === true,
+    enabled: data?.curseforge === true,
+    blockedProjects: data?.blockedProjects ?? EMPTY,
+    recommendedProjects: data?.recommendedProjects ?? EMPTY,
     isPending,
   };
 }

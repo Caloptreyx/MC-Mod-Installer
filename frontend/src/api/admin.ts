@@ -4,10 +4,20 @@ const BASE = '/api/admin/extensions/dev.caloptreyx.modinstaller';
 
 export interface AdminSettings {
   curseforgeConfigured: boolean;
+  blockedProjects: string[];
+  recommendedProjects: string[];
 }
 
-const toSettings = (settings: { curseforge_configured: boolean }): AdminSettings => ({
+interface RawAdminSettings {
+  curseforge_configured: boolean;
+  blocked_projects?: string[];
+  recommended_projects?: string[];
+}
+
+const toSettings = (settings: RawAdminSettings): AdminSettings => ({
   curseforgeConfigured: settings.curseforge_configured,
+  blockedProjects: Array.isArray(settings.blocked_projects) ? settings.blocked_projects : [],
+  recommendedProjects: Array.isArray(settings.recommended_projects) ? settings.recommended_projects : [],
 });
 
 export async function getAdminSettings(): Promise<AdminSettings> {
@@ -18,6 +28,18 @@ export async function getAdminSettings(): Promise<AdminSettings> {
 /** Stores `apiKey` as the CurseForge key; an empty string removes it. */
 export async function saveCurseforgeKey(apiKey: string): Promise<AdminSettings> {
   const { data } = await axiosInstance.put(`${BASE}/settings`, { curseforge_api_key: apiKey });
+  return toSettings(data.settings);
+}
+
+/** Saves blocked and recommended project policy lists without touching the CurseForge API key. */
+export async function saveAdminPolicies(
+  blockedProjects: string[],
+  recommendedProjects: string[],
+): Promise<AdminSettings> {
+  const { data } = await axiosInstance.put(`${BASE}/settings`, {
+    blocked_projects: blockedProjects,
+    recommended_projects: recommendedProjects,
+  });
   return toSettings(data.settings);
 }
 

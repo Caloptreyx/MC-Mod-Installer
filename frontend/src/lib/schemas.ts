@@ -62,6 +62,7 @@ export const serverEnvironmentSchema = z.object({
       setAt: z.string().nullable(),
     })
     .nullable(),
+  pinned: z.array(z.string()).default([]),
 });
 export type ServerEnvironment = z.infer<typeof serverEnvironmentSchema>;
 

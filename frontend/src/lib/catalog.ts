@@ -70,6 +70,8 @@ export interface ModVersion {
   downloadable: boolean;
   clientOnly: boolean;
   dependencies: ModDependency[];
+  /** Optional version changelog (Markdown for Modrinth, HTML for CurseForge). */
+  changelog?: string | null;
 }
 
 export const fromModrinthHit = (hit: modrinth.ModrinthSearchHit): ModSummary => ({
@@ -163,6 +165,7 @@ export function fromModrinthVersion(version: modrinth.ModrinthVersion): ModVersi
             },
           ],
     ),
+    changelog: version.changelog ?? null,
   };
 }
 

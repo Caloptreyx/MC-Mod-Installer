@@ -1,14 +1,23 @@
 import type { ModSummary, ModVersion } from './catalog.ts';
 import type { InstalledModFile, PackMarker } from './schemas.ts';
 import { DISABLED_SUFFIX, MODS_ROOT, type ModSource } from './constants.ts';
+import { isModPinned, normalizePinnedKeys } from './pinned.ts';
 import { platformMismatch } from './versions.ts';
+
+export interface MissingDependencyTarget {
+  source: ModSource;
+  projectId: string;
+  name: string;
+  slug: string | null;
+  iconUrl: string | null;
+}
 
 export type ModIssue =
   | { kind: 'duplicate'; files: string[] }
   | { kind: 'loader' }
   | { kind: 'gameVersion' }
   | { kind: 'clientOnly' }
-  | { kind: 'missingDependency'; names: string[] }
+  | { kind: 'missingDependency'; names: string[]; targets: MissingDependencyTarget[] }
   | { kind: 'incompatible'; names: string[] };
 
 /** An installed file with what is known about it. */
@@ -23,6 +32,8 @@ export interface IdentifiedMod extends InstalledModFile {
 export interface InstalledMod extends IdentifiedMod {
   /** The modpack marker lists this file. */
   fromPack: boolean;
+  /** The user pinned this mod to ignore update notifications and Update All. */
+  pinned: boolean;
   issues: ModIssue[];
 }
 
@@ -32,6 +43,8 @@ export interface IssueContext {
   /** Summaries of dependency projects, keyed by `source:id`, to match them across sources and name them. */
   dependencies: ReadonlyMap<string, ModSummary>;
   pack: PackMarker | null;
+  /** Lowercased pin keys (`source:id` or jar filenames) from `.mc-mod-installer.json`. */
+  pinned?: readonly string[];
 }
 
 const projectKey = (source: ModSource, id: string) => `${source}:${id}`;
@@ -63,8 +76,10 @@ function inPack(mod: InstalledModFile, pack: PackMarker | null): boolean {
 /**
  * Flags problems a mod loader would trip over: the same mod twice, wrong loader or Minecraft
  * version, client-only mods, missing required and installed incompatible dependencies.
+ * Also applies pinned state, suppressing update notifications on pinned mods.
  */
 export function withIssues(mods: IdentifiedMod[], context: IssueContext): InstalledMod[] {
+  const pinnedSet = new Set(normalizePinnedKeys(context.pinned ?? []));
   const enabled = mods.filter((mod) => mod.enabled && mod.project && mod.source);
   const installedKeys = new Set(enabled.map((mod) => projectKey(mod.source!, mod.project!.id)));
   // The same mod may be identified on the other source; match those by slug or title.
@@ -107,16 +122,63 @@ export function withIssues(mods: IdentifiedMod[], context: IssueContext): Instal
     if (mod.enabled && mod.version && mod.source) {
       const source = mod.source;
       const dependencies = mod.version.dependencies.filter((dependency) => dependency.projectId);
-      const missing = dependencies
-        .filter((dependency) => dependency.relation === 'required' && !isInstalled(source, dependency.projectId!))
-        .map((dependency) => nameOf(source, dependency.projectId!));
+      const seenMissing = new Set<string>();
+      const missingTargets: MissingDependencyTarget[] = [];
+      for (const dependency of dependencies) {
+        if (dependency.relation !== 'required') continue;
+        const depId = dependency.projectId!;
+        if (isInstalled(source, depId) || seenMissing.has(depId)) continue;
+        seenMissing.add(depId);
+        const summary = context.dependencies.get(projectKey(source, depId));
+        missingTargets.push({
+          source,
+          projectId: depId,
+          name: summary?.title ?? depId,
+          slug: summary?.slug ?? null,
+          iconUrl: summary?.iconUrl ?? null,
+        });
+      }
       const incompatible = dependencies
         .filter((dependency) => dependency.relation === 'incompatible' && isInstalled(source, dependency.projectId!))
         .map((dependency) => nameOf(source, dependency.projectId!));
-      if (missing.length > 0) issues.push({ kind: 'missingDependency', names: missing });
+      if (missingTargets.length > 0) {
+        issues.push({
+          kind: 'missingDependency',
+          names: missingTargets.map((target) => target.name),
+          targets: missingTargets,
+        });
+      }
       if (incompatible.length > 0) issues.push({ kind: 'incompatible', names: incompatible });
     }
 
-    return { ...mod, fromPack: inPack(mod, context.pack), issues };
+    const pinned = isModPinned(mod, pinnedSet);
+    return {
+      ...mod,
+      update: pinned ? null : mod.update,
+      fromPack: inPack(mod, context.pack),
+      pinned,
+      issues,
+    };
   });
+}
+
+/** Collects unique missing required dependencies across all installed mods. */
+export function collectMissingDependencies(mods: readonly InstalledMod[]): MissingDependencyTarget[] {
+  const seen = new Set<string>();
+  const targets: MissingDependencyTarget[] = [];
+
+  for (const mod of mods) {
+    for (const issue of mod.issues) {
+      if (issue.kind !== 'missingDependency') continue;
+      for (const target of issue.targets) {
+        const key = `${target.source}:${target.projectId}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          targets.push(target);
+        }
+      }
+    }
+  }
+
+  return targets;
 }

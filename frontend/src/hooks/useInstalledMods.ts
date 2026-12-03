@@ -111,7 +111,8 @@ export function useInstalledMods() {
   const queryClient = useQueryClient();
   const filesQueryKey = modInstallerQueryKey('mods', serverUuid);
   const curseforge = useCurseforgeStatus();
-  const { serverLoaders, minecraftVersion, loading: environmentLoading } = useModEnvironment();
+  const { environment, serverLoaders, minecraftVersion, loading: environmentLoading } = useModEnvironment();
+  const pinned = environment?.pinned ?? [];
 
   const files = useQuery({
     queryKey: filesQueryKey,
@@ -245,6 +246,7 @@ export function useInstalledMods() {
       minecraftVersion: fitting.isLoading ? null : minecraftVersion,
       dependencies,
       pack: files.data.pack,
+      pinned,
     });
   }, [
     files.data,
@@ -255,6 +257,7 @@ export function useInstalledMods() {
     updates.data,
     serverLoaders,
     minecraftVersion,
+    pinned,
   ]);
 
   const byProject = useMemo(() => {
@@ -278,6 +281,7 @@ export function useInstalledMods() {
   return {
     mods,
     pack: files.data?.pack ?? null,
+    pinned,
     /** Installed file of a project, by source and project id. */
     installedProject: (source: ModSource, projectId: string) => byProject.get(`${source}:${projectId}`) ?? null,
     /** Names of every file in `mods/`. */
