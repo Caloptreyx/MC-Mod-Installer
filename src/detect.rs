@@ -288,6 +288,8 @@ pub struct Detection {
     pub log_stale: bool,
     #[serde(rename = "override")]
     pub manual_override: Option<ManualOverride>,
+    /// Pinned mod filenames / `source:id` keys read from `.mc-mod-installer.json`.
+    pub pinned: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -446,10 +448,10 @@ pub fn detect(inputs: &Inputs) -> Detection {
     let mut candidates = Vec::new();
     let mut evidence_notes = Vec::new();
 
-    let manual_override = match inputs.override_file.as_deref() {
-        Some(text) => {
-            let parsed = parse_override(text);
-            if parsed.is_none() {
+    let (manual_override, pinned) = match inputs.override_file.as_deref() {
+        Some(text) => match parse_config_file(text) {
+            Some((manual, pinned)) => (manual, pinned),
+            None => {
                 evidence_notes.push(Evidence {
                     source: Source::Override,
                     detail: OVERRIDE_FILE.to_string(),
@@ -458,10 +460,10 @@ pub fn detect(inputs: &Inputs) -> Detection {
                     loader_version: None,
                     note: Some(Note::Invalid),
                 });
+                (None, Vec::new())
             }
-            parsed
-        }
-        None => None,
+        },
+        None => (None, Vec::new()),
     };
     if let Some(manual) = &manual_override {
         candidates.push(
@@ -575,6 +577,7 @@ pub fn detect(inputs: &Inputs) -> Detection {
         conflicts,
         log_stale,
         manual_override,
+        pinned,
     }
 }
 
@@ -754,25 +757,52 @@ fn minecraft_prefix(name: &str) -> Option<(String, Option<String>)> {
     Some((valid(minecraft)?, safe_version(rest)))
 }
 
-fn parse_override(text: &str) -> Option<ManualOverride> {
+/// Parses `.mc-mod-installer.json`, returning `(optional manual override, normalized pinned keys)`.
+/// Returns `None` when the file is not a JSON object or contains a malformed `override` / `pinned`.
+fn parse_config_file(text: &str) -> Option<(Option<ManualOverride>, Vec<String>)> {
     let value: Value = serde_json::from_str(text).ok()?;
-    let entry = value.get("override")?;
-    let software = Software::from_id(entry.get("software")?.as_str()?)?;
-    let optional = |key: &str, check: fn(&str) -> Option<String>| match entry.get(key) {
-        None | Some(Value::Null) => Some(None),
-        Some(Value::String(text)) if text.trim().is_empty() => Some(None),
-        Some(Value::String(text)) => check(text.trim()).map(Some),
-        Some(_) => None,
+    let object = value.as_object()?;
+
+    let manual = match object.get("override") {
+        None | Some(Value::Null) => None,
+        Some(entry) => {
+            let software = Software::from_id(entry.get("software")?.as_str()?)?;
+            let optional = |key: &str, check: fn(&str) -> Option<String>| match entry.get(key) {
+                None | Some(Value::Null) => Some(None),
+                Some(Value::String(text)) if text.trim().is_empty() => Some(None),
+                Some(Value::String(text)) => check(text.trim()).map(Some),
+                Some(_) => None,
+            };
+
+            Some(ManualOverride {
+                software,
+                minecraft_version: optional("minecraftVersion", valid)?,
+                loader_version: optional("loaderVersion", safe_version)?,
+                set_at: string_field(&value, "setAt")
+                    .filter(|value| value.len() <= 64)
+                    .map(str::to_string),
+            })
+        }
     };
 
-    Some(ManualOverride {
-        software,
-        minecraft_version: optional("minecraftVersion", valid)?,
-        loader_version: optional("loaderVersion", safe_version)?,
-        set_at: string_field(&value, "setAt")
-            .filter(|value| value.len() <= 64)
-            .map(str::to_string),
-    })
+    let pinned = match object.get("pinned") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => {
+            let mut seen = std::collections::HashSet::new();
+            let mut out = Vec::new();
+            for item in items {
+                let raw = item.as_str()?;
+                let normalized = raw.trim().to_ascii_lowercase();
+                if !normalized.is_empty() && normalized.len() <= 255 && seen.insert(normalized.clone()) {
+                    out.push(normalized);
+                }
+            }
+            out
+        }
+        Some(_) => return None,
+    };
+
+    Some((manual, pinned))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2966,5 +2996,66 @@ mod tests {
         ] {
             assert!(!is_valid_version(rejected), "{rejected} should be rejected");
         }
+    }
+
+    #[test]
+    fn config_file_supports_pinned_with_and_without_override() {
+        // Pinned-only file must not emit an invalid override evidence note.
+        let pinned_only = detect(&Inputs {
+            override_file: Some(
+                r#"{"pinned":["Modrinth:AANobbMI"," Sodium.jar ","modrinth:aanobbmi",""]}"#
+                    .to_string(),
+            ),
+            ..Default::default()
+        });
+        assert_eq!(pinned_only.manual_override, None);
+        assert_eq!(pinned_only.pinned, vec!["modrinth:aanobbmi", "sodium.jar"]);
+        assert!(
+            !pinned_only
+                .evidence
+                .iter()
+                .any(|item| item.source == Source::Override && item.note == Some(Note::Invalid))
+        );
+
+        // Both override and pinned coexist cleanly.
+        let combined = detect(&Inputs {
+            override_file: Some(
+                r#"{"override":{"software":"fabric","minecraftVersion":"1.21.1","loaderVersion":"0.16.5"},"setAt":"2026-11-01T00:00:00Z","pinned":["curseforge:394468"]}"#
+                    .to_string(),
+            ),
+            ..Default::default()
+        });
+        expect(
+            &combined,
+            Some((Software::Fabric, Source::Override)),
+            Some(("1.21.1", Source::Override)),
+        );
+        assert_eq!(combined.pinned, vec!["curseforge:394468"]);
+
+        // Empty JSON object (after unpinning last mod with no override) is valid, not invalid.
+        let empty = detect(&Inputs {
+            override_file: Some("{}".to_string()),
+            ..Default::default()
+        });
+        assert!(empty.pinned.is_empty());
+        assert!(empty.manual_override.is_none());
+        assert!(
+            !empty
+                .evidence
+                .iter()
+                .any(|item| item.source == Source::Override && item.note == Some(Note::Invalid))
+        );
+
+        // Non-array pinned marks the file invalid.
+        let invalid = detect(&Inputs {
+            override_file: Some(r#"{"pinned":"sodium.jar"}"#.to_string()),
+            ..Default::default()
+        });
+        assert!(
+            invalid
+                .evidence
+                .iter()
+                .any(|item| item.source == Source::Override && item.note == Some(Note::Invalid))
+        );
     }
 }

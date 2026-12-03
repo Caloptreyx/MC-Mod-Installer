@@ -74,6 +74,10 @@ mod status {
     struct Response {
         /// Whether CurseForge can be used as a mod source.
         curseforge: bool,
+        /// Projects administrators prohibit installing.
+        blocked_projects: Vec<String>,
+        /// Projects administrators recommend on the Browse page.
+        recommended_projects: Vec<String>,
     }
 
     #[utoipa::path(get, path = "/", responses(
@@ -95,8 +99,11 @@ mod status {
         )
         .await?;
 
+        let settings = crate::settings::get_settings(&state).await?;
         ApiResponse::new_serialized(Response {
-            curseforge: crate::settings::curseforge_key(&state).await?.is_some(),
+            curseforge: settings.curseforge_api_key.is_some(),
+            blocked_projects: settings.blocked_projects,
+            recommended_projects: settings.recommended_projects,
         })
         .ok()
     }
@@ -537,6 +544,57 @@ mod file {
     }
 }
 
+mod changelog {
+    use axum::extract::Path;
+    use serde::Serialize;
+    use shared::{
+        ApiError, GetState,
+        models::user::{GetPermissionManager, GetUser},
+        response::{ApiResponse, ApiResponseResult},
+    };
+    use utoipa::ToSchema;
+
+    #[derive(ToSchema, Serialize)]
+    struct Response {
+        changelog: String,
+    }
+
+    #[utoipa::path(get, path = "/", responses(
+        (status = OK, body = inline(Response)),
+        (status = UNAUTHORIZED, body = ApiError),
+        (status = NOT_FOUND, body = ApiError),
+        (status = TOO_MANY_REQUESTS, body = ApiError),
+        (status = SERVICE_UNAVAILABLE, body = ApiError),
+    ), params(
+        ("server" = uuid::Uuid, description = "The server ID"),
+        ("project" = String, description = "The CurseForge project ID", example = "394468"),
+        ("file" = String, description = "The CurseForge file ID", example = "5000001"),
+    ))]
+    pub async fn route(
+        state: GetState,
+        permissions: GetPermissionManager,
+        user: GetUser,
+        Path((_server, project, file)): Path<(String, String, String)>,
+    ) -> ApiResponseResult {
+        let key = super::authorize(
+            &state,
+            &permissions,
+            &user,
+            super::BROWSE_PERMISSION,
+            super::BROWSE_BUCKET,
+            super::BROWSE_LIMIT,
+        )
+        .await?;
+        let (project, file) = (
+            crate::curseforge::parse_id(&project)?,
+            crate::curseforge::parse_id(&file)?,
+        );
+        let changelog = crate::curseforge::changelog(&state, &key, project, file).await?;
+
+        ApiResponse::new_serialized(Response { changelog }).ok()
+    }
+}
+
 mod fingerprints {
     use crate::curseforge::FingerprintResult;
     use garde::Validate;
@@ -634,7 +692,10 @@ pub fn router(state: &State) -> OpenApiRouter<State> {
                 "/files",
                 leaf(OpenApiRouter::new().routes(routes!(files::route)).nest(
                     "/{file}",
-                    leaf(OpenApiRouter::new().routes(routes!(file::route))),
+                    leaf(OpenApiRouter::new().routes(routes!(file::route)).nest(
+                        "/changelog",
+                        leaf(OpenApiRouter::new().routes(routes!(changelog::route))),
+                    )),
                 )),
             )),
         )

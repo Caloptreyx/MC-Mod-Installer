@@ -507,6 +507,30 @@ pub async fn version(
         .await
 }
 
+/// HTML changelog for one CurseForge file.
+pub async fn changelog(
+    state: &State,
+    key: &str,
+    project_id: i64,
+    file_id: i64,
+) -> Result<String, anyhow::Error> {
+    state
+        .cache
+        .cached(
+            &format!("modinstaller::curseforge::changelog::{project_id}::{file_id}"),
+            CACHE_TTL,
+            || async {
+                let response: Envelope<String> = fetch_json(get(
+                    key,
+                    &format!("/v1/mods/{project_id}/files/{file_id}/changelog"),
+                )?)
+                .await?;
+                Ok::<_, anyhow::Error>(response.data)
+            },
+        )
+        .await
+}
+
 /// Several files by id (unknown ids are left out), chunked to respect CurseForge batch limits.
 async fn files_by_id(
     state: &State,

@@ -11,7 +11,7 @@ mod post {
     use shared::{
         ApiError, GetState,
         models::{
-            server::GetServer,
+            server::{GetServer, GetServerActivityLogger},
             user::{GetPermissionManager, GetUser},
         },
         response::{ApiResponse, ApiResponseResult},
@@ -134,6 +134,7 @@ mod post {
         permissions: GetPermissionManager,
         user: GetUser,
         mut server: GetServer,
+        activity_logger: GetServerActivityLogger,
         shared::Payload(data): shared::Payload<Payload>,
     ) -> ApiResponseResult {
         // Only someone who can place files in mods/ needs to check one.
@@ -249,10 +250,25 @@ mod post {
                 .ok();
         };
 
-        ApiResponse::new_serialized(Response {
-            matches: same(data.algorithm, actual, &data.expected),
-        })
-        .ok()
+        let matches = same(data.algorithm, actual, &data.expected);
+        let algorithm_name = match data.algorithm {
+            Algorithm::Sha1 => "sha1",
+            Algorithm::Sha256 => "sha256",
+            Algorithm::Sha512 => "sha512",
+            Algorithm::Curseforge => "curseforge",
+        };
+        activity_logger
+            .log(
+                "server:modinstaller.verify",
+                serde_json::json!({
+                    "file": data.file,
+                    "algorithm": algorithm_name,
+                    "matches": matches,
+                }),
+            )
+            .await;
+
+        ApiResponse::new_serialized(Response { matches }).ok()
     }
 
     #[cfg(test)]

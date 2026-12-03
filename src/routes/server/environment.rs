@@ -25,7 +25,7 @@ mod get {
     const LIBRARY_MAX_PAGES: u64 = 5;
     const MAX_ARGS_SIZE: u64 = 256 * 1024;
     const MAX_SMALL_FILE: u64 = 64 * 1024;
-    const MAX_OVERRIDE_SIZE: u64 = 16 * 1024;
+    const MAX_OVERRIDE_SIZE: u64 = 64 * 1024;
     /// The modpack marker may carry a list of every pack file.
     const MAX_MODPACK_MARKER: u64 = 2 * 1024 * 1024;
 

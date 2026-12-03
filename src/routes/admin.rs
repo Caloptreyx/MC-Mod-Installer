@@ -7,12 +7,16 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 #[derive(utoipa::ToSchema, serde::Serialize)]
 pub struct AdminSettings {
     curseforge_configured: bool,
+    blocked_projects: Vec<String>,
+    recommended_projects: Vec<String>,
 }
 
 impl From<&crate::settings::ExtensionSettingsData> for AdminSettings {
     fn from(settings: &crate::settings::ExtensionSettingsData) -> Self {
         Self {
             curseforge_configured: settings.curseforge_api_key.is_some(),
+            blocked_projects: settings.blocked_projects.clone(),
+            recommended_projects: settings.recommended_projects.clone(),
         }
     }
 }
@@ -69,10 +73,16 @@ mod put_settings {
 
     #[derive(ToSchema, Validate, Deserialize)]
     pub struct Payload {
-        /// The new key; an empty string removes the stored key.
+        /// The new key; an empty string removes the stored key; omit to keep unchanged.
         #[garde(length(chars, max = 255))]
         #[schema(max_length = 255)]
-        curseforge_api_key: String,
+        curseforge_api_key: Option<String>,
+        /// Projects blocked from installation (`source:id`, `source:slug`, or bare slug).
+        #[garde(inner(length(max = 200), inner(length(chars, max = 128))))]
+        blocked_projects: Option<Vec<String>>,
+        /// Projects recommended on the Browse page (`modrinth:slug` or `curseforge:id`).
+        #[garde(inner(length(max = 200), inner(length(chars, max = 128))))]
+        recommended_projects: Option<Vec<String>>,
     }
 
     #[derive(ToSchema, Serialize)]
@@ -112,15 +122,57 @@ mod put_settings {
         }
 
         // a pasted key with a trailing newline is not a valid header value
-        let key = data.curseforge_api_key.trim();
-        if !key.is_empty() {
-            crate::curseforge::validate_api_key(key)?;
-        }
+        let new_key = match data.curseforge_api_key.as_deref() {
+            Some(raw) => {
+                let key = raw.trim();
+                if !key.is_empty() {
+                    crate::curseforge::validate_api_key(key)?;
+                }
+                Some((!key.is_empty()).then(|| key.to_string()))
+            }
+            None => None,
+        };
+
+        let new_blocked = match data.blocked_projects.as_deref() {
+            Some(list) => match crate::settings::normalize_project_list(list, false) {
+                Ok(normalized) => Some(normalized),
+                Err(errors) => {
+                    return ApiResponse::new_serialized(ApiError::new_strings_value(errors))
+                        .with_status(StatusCode::BAD_REQUEST)
+                        .ok();
+                }
+            },
+            None => None,
+        };
+
+        let new_recommended = match data.recommended_projects.as_deref() {
+            Some(list) => match crate::settings::normalize_project_list(list, true) {
+                Ok(normalized) => Some(normalized),
+                Err(errors) => {
+                    return ApiResponse::new_serialized(ApiError::new_strings_value(errors))
+                        .with_status(StatusCode::BAD_REQUEST)
+                        .ok();
+                }
+            },
+            None => None,
+        };
 
         let mut settings = state.settings.get_mut().await?;
         let extension = settings.find_mut_extension_settings::<ExtensionSettingsData>()?;
-        let changed = extension.curseforge_api_key.as_deref() != (!key.is_empty()).then_some(key);
-        extension.curseforge_api_key = (!key.is_empty()).then(|| key.to_string());
+        let key_changed = match new_key {
+            Some(key) => {
+                let changed = extension.curseforge_api_key != key;
+                extension.curseforge_api_key = key;
+                changed
+            }
+            None => false,
+        };
+        if let Some(blocked) = new_blocked {
+            extension.blocked_projects = blocked;
+        }
+        if let Some(recommended) = new_recommended {
+            extension.recommended_projects = recommended;
+        }
         let response = AdminSettings::from(&*extension);
         settings.save().await?;
 
@@ -130,7 +182,9 @@ mod put_settings {
                 "modinstaller:settings.update",
                 serde_json::json!({
                     "curseforge_configured": response.curseforge_configured,
-                    "curseforge_api_key_changed": changed,
+                    "curseforge_api_key_changed": key_changed,
+                    "blocked_projects_count": response.blocked_projects.len(),
+                    "recommended_projects_count": response.recommended_projects.len(),
                 }),
             )
             .await;
