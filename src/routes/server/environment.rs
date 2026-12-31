@@ -302,7 +302,7 @@ mod get {
             version_jars,
             variables,
             egg_name: server.egg.name.to_string(),
-            nest_name: server.nest.name.to_string(),
+            nest_name: server.egg.nest.name.to_string(),
             startup: server.startup.to_string(),
             image: server.image.to_string(),
         };
