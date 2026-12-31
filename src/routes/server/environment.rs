@@ -10,6 +10,8 @@ mod get {
     use shared::{
         ApiError, GetState,
         models::{
+            ByUuid,
+            nest::Nest,
             server::GetServer,
             server_variable::ServerVariable,
             user::{GetPermissionManager, GetUser},
@@ -280,6 +282,7 @@ mod get {
             },
         );
 
+        let nest = Nest::by_uuid_cached(&state.database, server.egg.nest.uuid).await?;
         let inputs = Inputs {
             root: root?.map(dir_entries).unwrap_or_default(),
             config,
@@ -302,7 +305,7 @@ mod get {
             version_jars,
             variables,
             egg_name: server.egg.name.to_string(),
-            nest_name: server.egg.nest.name.to_string(),
+            nest_name: nest.name.to_string(),
             startup: server.startup.to_string(),
             image: server.image.to_string(),
         };
